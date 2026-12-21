@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { SampleLogMeta } from '../../src/types/logsense.js';
+import type { SampleLogMeta } from '../../src/types/logsense.ts';
 
 const SAMPLE_DIR = path.resolve(process.cwd(), 'data', 'sample_logs');
 

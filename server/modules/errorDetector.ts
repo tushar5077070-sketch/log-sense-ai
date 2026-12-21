@@ -3,7 +3,7 @@ import type {
   ParsedLogEntry,
   SeverityCounts,
   TimeSeriesBucket,
-} from '../../src/types/logsense.js';
+} from '../../src/types/logsense.ts';
 
 function formatDuration(ms: number): string {
   if (ms <= 0) return '< 1s';

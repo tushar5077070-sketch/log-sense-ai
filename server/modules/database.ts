@@ -6,21 +6,33 @@ import type {
   InvestigationListItem,
   InvestigationRecord,
   InvestigationStatus,
-} from '../../src/types/logsense.js';
+} from '../../src/types/logsense.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DB_PATH = path.join(DATA_DIR, 'logsense.db');
+function resolveWritableDataDir(): string {
+  const primary = path.resolve(process.cwd(), 'data');
+  try {
+    if (!fs.existsSync(primary)) {
+      fs.mkdirSync(primary, { recursive: true });
+    }
+    fs.accessSync(primary, fs.constants.W_OK);
+    return primary;
+  } catch {
+    const fallback = path.join('/tmp', 'logsense-data');
+    if (!fs.existsSync(fallback)) {
+      fs.mkdirSync(fallback, { recursive: true });
+    }
+    return fallback;
+  }
+}
 
 let dbInstance: DatabaseSync | null = null;
 
 function getDb(): DatabaseSync {
   if (dbInstance) return dbInstance;
 
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-
-  const db = new DatabaseSync(DB_PATH);
+  const dataDir = resolveWritableDataDir();
+  const dbPath = path.join(dataDir, 'logsense.db');
+  const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA foreign_keys = ON;');
 

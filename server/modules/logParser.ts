@@ -1,4 +1,4 @@
-import type { LogLevel, ParsedLogEntry } from '../../src/types/logsense.js';
+import type { LogLevel, ParsedLogEntry } from '../../src/types/logsense.ts';
 
 export interface ParseResult {
   entries: ParsedLogEntry[];

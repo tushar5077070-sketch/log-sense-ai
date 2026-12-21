@@ -7,12 +7,12 @@ import type {
   LogSummaryStats,
   ParsedLogEntry,
   RootCauseReport,
-} from '../../src/types/logsense.js';
+} from '../../src/types/logsense.ts';
 import {
   buildEvidenceDossier,
   runLocalRuleBasedAnalysis,
-} from './rootCauseEngine.js';
-import { redactText, sanitizeForPromptEvidence } from './secretRedactor.js';
+} from './rootCauseEngine.ts';
+import { redactText, sanitizeForPromptEvidence } from './secretRedactor.ts';
 
 const GEMINI_MODEL = 'gemini-helium';
 

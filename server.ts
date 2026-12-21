@@ -10,8 +10,8 @@ import type {
   ChatMessage,
   InvestigationRecord,
   InvestigationStatus,
-} from './src/types/logsense.js';
-import { answerLogQuestion, generateRootCauseAnalysis } from './server/modules/aiAnalyzer.js';
+} from './src/types/logsense.ts';
+import { answerLogQuestion, generateRootCauseAnalysis } from './server/modules/aiAnalyzer.ts';
 import {
   deleteInvestigation,
   getInvestigationById,
@@ -20,21 +20,21 @@ import {
   saveInvestigation,
   updateInvestigationReport,
   updateInvestigationStatus,
-} from './server/modules/database.js';
-import { analyzeLogMetrics } from './server/modules/errorDetector.js';
-import { parseLogContent } from './server/modules/logParser.js';
+} from './server/modules/database.ts';
+import { analyzeLogMetrics } from './server/modules/errorDetector.ts';
+import { parseLogContent } from './server/modules/logParser.ts';
 import {
   buildCorrelationChains,
   clusterErrorPatterns,
   detectFrequencyAnomalies,
-} from './server/modules/patternDetector.js';
-import { buildInvestigationPdfBuffer } from './server/modules/reportGenerator.js';
-import { listSampleLogs, readSampleLogContent } from './server/modules/sampleLogs.js';
-import { redactLines } from './server/modules/secretRedactor.js';
+} from './server/modules/patternDetector.ts';
+import { buildInvestigationPdfBuffer } from './server/modules/reportGenerator.ts';
+import { listSampleLogs, readSampleLogContent } from './server/modules/sampleLogs.ts';
+import { redactLines } from './server/modules/secretRedactor.ts';
 
 dotenv.config();
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB
 const ALLOWED_EXTENSIONS = new Set(['.log', '.txt', '.csv']);
 const VALID_STATUSES = new Set<InvestigationStatus>(['open', 'investigating', 'resolved']);
@@ -548,9 +548,13 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  const dataDir = path.resolve(process.cwd(), 'data');
-  if (!fs.existsSync(dataDir)) {
-    fs.mkdirSync(dataDir, { recursive: true });
+  try {
+    const dataDir = path.resolve(process.cwd(), 'data');
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+  } catch {
+    // database.ts will fall back to /tmp/logsense-data if cwd is read-only
   }
 
   app.listen(PORT, '0.0.0.0', () => {

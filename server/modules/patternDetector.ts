@@ -6,7 +6,7 @@ import type {
   ParsedLogEntry,
   PrecedingEvent,
   TimeSeriesBucket,
-} from '../../src/types/logsense.js';
+} from '../../src/types/logsense.ts';
 
 const LEVEL_PRIORITY: Record<LogLevel, number> = {
   FATAL: 6,

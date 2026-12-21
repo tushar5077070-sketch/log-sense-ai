@@ -7,8 +7,8 @@ import type {
   RecommendationItem,
   RootCauseReport,
   SupportingEvidenceItem,
-} from '../../src/types/logsense.js';
-import { redactText, sanitizeForPromptEvidence } from './secretRedactor.js';
+} from '../../src/types/logsense.ts';
+import { redactText, sanitizeForPromptEvidence } from './secretRedactor.ts';
 
 export interface EvidenceDossier {
   fileName: string;

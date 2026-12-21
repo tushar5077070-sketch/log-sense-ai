@@ -2,16 +2,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { analyzeLogMetrics } from '../server/modules/errorDetector.js';
-import { parseLogContent } from '../server/modules/logParser.js';
+import { analyzeLogMetrics } from '../server/modules/errorDetector.ts';
+import { parseLogContent } from '../server/modules/logParser.ts';
 import {
   buildCorrelationChains,
   clusterErrorPatterns,
   detectFrequencyAnomalies,
-} from '../server/modules/patternDetector.js';
-import { buildInvestigationPdfBuffer } from '../server/modules/reportGenerator.js';
-import { runLocalRuleBasedAnalysis } from '../server/modules/rootCauseEngine.js';
-import { redactLines, sanitizeForPromptEvidence } from '../server/modules/secretRedactor.js';
+} from '../server/modules/patternDetector.ts';
+import { buildInvestigationPdfBuffer } from '../server/modules/reportGenerator.ts';
+import { runLocalRuleBasedAnalysis } from '../server/modules/rootCauseEngine.ts';
+import { redactLines, sanitizeForPromptEvidence } from '../server/modules/secretRedactor.ts';
 
 test('secretRedactor scrubs DB passwords, Bearer JWTs, and API keys while preserving structure', () => {
   const lines = [

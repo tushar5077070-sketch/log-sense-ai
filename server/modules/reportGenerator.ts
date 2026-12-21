@@ -1,5 +1,5 @@
 import PDFDocument from 'pdfkit';
-import type { InvestigationRecord } from '../../src/types/logsense.js';
+import type { InvestigationRecord } from '../../src/types/logsense.ts';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;

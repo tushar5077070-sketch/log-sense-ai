@@ -1,4 +1,4 @@
-import type { RedactionSummary } from '../../src/types/logsense.js';
+import type { RedactionSummary } from '../../src/types/logsense.ts';
 
 interface SecretPattern {
   label: string;
