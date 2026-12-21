@@ -1,14 +1,60 @@
-import { useState } from 'react';
-import { RefreshCw, ShieldAlert } from 'lucide-react';
-import type { InvestigationRecord } from '../types/logsense';
+import { useMemo, useState, type ReactNode } from 'react';
+import { ChevronDown, ChevronRight, RefreshCw, ShieldAlert } from 'lucide-react';
+import type { InvestigationRecord, InvestigationStatus } from '../types/logsense';
 
 interface RootCauseViewProps {
   investigation: InvestigationRecord | null;
   geminiConfigured: boolean;
   reanalyzing: boolean;
   onReanalyze: (mode: 'auto' | 'local') => void;
+  onUpdateStatus: (status: InvestigationStatus) => void;
   onInspectLine: (lineNumber: number) => void;
   onNavigateUpload: () => void;
+}
+
+function CollapsibleSection({
+  kicker,
+  title,
+  subtitle,
+  defaultOpen = true,
+  headerAction,
+  children,
+}: {
+  kicker: string;
+  title: string;
+  subtitle?: string;
+  defaultOpen?: boolean;
+  headerAction?: ReactNode;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+
+  return (
+    <section className="rounded-xl border border-slate-800 bg-[#0f1624] overflow-hidden">
+      <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 border-b border-slate-800/80">
+        <button
+          type="button"
+          onClick={() => setOpen((o) => !o)}
+          className="flex items-start gap-3 text-left flex-1 min-w-[220px]"
+        >
+          <span className="mt-1 text-slate-400">
+            {open ? (
+              <ChevronDown className="h-4 w-4" />
+            ) : (
+              <ChevronRight className="h-4 w-4" />
+            )}
+          </span>
+          <div>
+            <p className="text-[11px] font-semibold text-blue-400">{kicker}</p>
+            <h2 className="text-base font-semibold text-white">{title}</h2>
+            {subtitle && <p className="mt-0.5 text-xs text-slate-400">{subtitle}</p>}
+          </div>
+        </button>
+        {headerAction && <div className="shrink-0">{headerAction}</div>}
+      </div>
+      {open && <div className="p-5">{children}</div>}
+    </section>
+  );
 }
 
 export function RootCauseView({
@@ -16,50 +62,93 @@ export function RootCauseView({
   geminiConfigured,
   reanalyzing,
   onReanalyze,
+  onUpdateStatus,
   onInspectLine,
   onNavigateUpload,
 }: RootCauseViewProps) {
-  const [expandedChain, setExpandedChain] = useState<string | null>(null);
+  const timelineEvents = useMemo(() => {
+    if (!investigation) return [];
+    const significant = investigation.logEntries.filter(
+      (e) =>
+        e.level === 'FATAL' ||
+        e.level === 'CRITICAL' ||
+        e.level === 'ERROR' ||
+        e.level === 'WARNING'
+    );
+    if (significant.length > 0) {
+      return significant.slice(0, 35);
+    }
+    return investigation.logEntries.slice(0, 20);
+  }, [investigation]);
 
   if (!investigation) {
     return (
       <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-10 text-center space-y-3">
-        <h2 className="text-base font-semibold text-white">No Root Cause Report Available</h2>
+        <h2 className="text-base font-semibold text-white">No Active Investigation</h2>
         <p className="text-xs text-slate-400">
-          Upload an application log or run a sample scenario to generate structured root cause analysis.
+          Upload an application log or run a sample scenario to open the Investigation Workspace.
         </p>
         <button
           type="button"
           onClick={onNavigateUpload}
           className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500"
         >
-          Upload Logs
+          New Investigation
         </button>
       </div>
     );
   }
 
-  const { rootCauseReport: rca, correlationChains, errorClusters, anomalies } = investigation;
+  const {
+    summary,
+    rootCauseReport: rca,
+    correlationChains,
+    errorClusters,
+    anomalies,
+  } = investigation;
+
+  const criticalCount = summary.severityCounts.FATAL + summary.severityCounts.CRITICAL;
+  const affectedCount = criticalCount + summary.severityCounts.ERROR + summary.severityCounts.WARNING;
+  const severityLabel =
+    criticalCount > 0
+      ? 'Critical'
+      : summary.severityCounts.ERROR > 0
+        ? 'High'
+        : summary.severityCounts.WARNING > 0
+          ? 'Moderate'
+          : 'Healthy';
+
+  const severityTone =
+    criticalCount > 0
+      ? 'text-red-400'
+      : summary.severityCounts.ERROR > 0
+        ? 'text-orange-400'
+        : summary.severityCounts.WARNING > 0
+          ? 'text-amber-400'
+          : 'text-emerald-400';
+
+  const detectionTime =
+    summary.firstFailure?.timestamp ?? summary.timeRange.start ?? investigation.createdAt;
   const anomalyList = anomalies.filter((a) => a.isAnomaly);
 
   return (
     <div className="space-y-6">
-      {/* Mode & Action Banner */}
+      {/* Analysis Engine Notice & Actions */}
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-[#0f1624] p-4">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span
               className={`font-semibold ${
-                rca.mode === 'gemini' ? 'text-blue-400' : 'text-amber-400'
+                rca.mode === 'gemini' ? 'text-purple-300' : 'text-amber-400'
               }`}
             >
               {rca.mode === 'gemini'
-                ? `Google Gemini Analysis (${rca.modelName})`
+                ? `AI Analysis · Google Gemini (${rca.modelName})`
                 : 'Local Rule-Based Analysis Mode'}
             </span>
             <span className="text-slate-600" aria-hidden="true">·</span>
             <span className="font-mono tabular-nums text-slate-400">
-              Generated {new Date(rca.generatedAt).toLocaleString()}
+              {new Date(rca.generatedAt).toLocaleString()}
             </span>
           </div>
           {rca.notice && (
@@ -76,7 +165,7 @@ export function RootCauseView({
               type="button"
               disabled={reanalyzing}
               onClick={() => onReanalyze('auto')}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-blue-600 to-purple-600 px-3 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${reanalyzing ? 'animate-spin' : ''}`} />
               {reanalyzing ? 'Analyzing...' : 'Re-run with Gemini'}
@@ -93,290 +182,283 @@ export function RootCauseView({
         </div>
       </div>
 
-      {/* Primary Diagnosis */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        <div className="lg:col-span-2 rounded-xl border border-slate-800 bg-[#0f1624] p-6 space-y-5">
-          <div>
-            <p className="text-xs font-medium text-blue-400">Probable Root Cause</p>
-            <h2 className="mt-1 text-lg font-semibold text-white">{rca.probableRootCause}</h2>
-          </div>
-
-          <div className="space-y-1.5 border-t border-slate-800/80 pt-4">
-            <h3 className="text-xs font-semibold text-slate-300">What Happened</h3>
-            <p className="text-sm leading-relaxed text-slate-300">{rca.executiveSummary}</p>
-          </div>
-
-          <div className="space-y-1.5 border-t border-slate-800/80 pt-4">
-            <h3 className="text-xs font-semibold text-slate-300">Trigger Event</h3>
-            <p className="font-mono text-xs leading-relaxed text-slate-200 bg-[#0b111d] border border-slate-800 rounded-lg p-3">
-              {rca.triggerEvent}
-            </p>
-          </div>
-        </div>
-
-        {/* Confidence & Related Errors */}
-        <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-6 space-y-5">
-          <div>
-            <p className="text-xs text-slate-400">Diagnostic Confidence</p>
-            <div className="mt-2 flex items-baseline gap-2">
-              <span className="font-mono text-3xl font-semibold tabular-nums text-white">
-                {rca.confidence.score}%
-              </span>
-              <span
-                className={`text-xs font-semibold ${
-                  rca.confidence.level === 'High'
-                    ? 'text-emerald-400'
-                    : rca.confidence.level === 'Medium'
-                      ? 'text-amber-400'
-                      : 'text-orange-400'
+      {/* A. Incident Summary */}
+      <CollapsibleSection
+        kicker="Section A · Incident Summary"
+        title={investigation.fileName}
+        subtitle={rca.executiveSummary}
+        defaultOpen
+        headerAction={
+          <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#090d16] p-1">
+            {(['open', 'investigating', 'resolved'] as InvestigationStatus[]).map((status) => (
+              <button
+                key={status}
+                type="button"
+                onClick={() => onUpdateStatus(status)}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize transition-colors ${
+                  investigation.status === status
+                    ? status === 'resolved'
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : status === 'investigating'
+                        ? 'bg-blue-500/20 text-blue-300'
+                        : 'bg-amber-500/20 text-amber-300'
+                    : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                {rca.confidence.level} Confidence
-              </span>
-            </div>
-            <p className="mt-2 text-xs leading-relaxed text-slate-400">
-              {rca.confidence.rationale}
-            </p>
-          </div>
-
-          <div className="border-t border-slate-800/80 pt-4 space-y-2">
-            <h3 className="text-xs font-semibold text-slate-300">Alternative Possible Causes</h3>
-            <ul className="space-y-1.5 text-xs text-slate-400">
-              {rca.alternativeCauses.map((alt, i) => (
-                <li key={i} className="leading-relaxed">
-                  • {alt}
-                </li>
-              ))}
-            </ul>
-          </div>
-        </div>
-      </div>
-
-      {/* Confirmed Observations vs Hypotheses */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-5 space-y-3">
-          <div>
-            <h3 className="text-sm font-semibold text-emerald-400">
-              Confirmed Observations
-            </h3>
-            <p className="text-xs text-slate-400">
-              Facts directly observed in the uploaded log entries
-            </p>
-          </div>
-          <ul className="space-y-2 text-xs leading-relaxed text-slate-200">
-            {rca.confirmedObservations.map((obs, idx) => (
-              <li key={idx} className="rounded-lg bg-[#0b111d] border border-slate-800/90 p-3">
-                {obs}
-              </li>
+                {status}
+              </button>
             ))}
-          </ul>
-        </div>
-
-        <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-5 space-y-3">
-          <div>
-            <h3 className="text-sm font-semibold text-purple-400">
-              Reasoned Hypotheses
-            </h3>
-            <p className="text-xs text-slate-400">
-              Inferred causal explanations requiring code or infrastructure verification
+          </div>
+        }
+      >
+        <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+          <div className="rounded-lg border border-slate-800/80 bg-[#0b111d] p-3.5">
+            <p className="text-[11px] text-slate-400">Incident Severity</p>
+            <p className={`mt-1 text-sm font-semibold ${severityTone}`}>{severityLabel}</p>
+          </div>
+          <div className="rounded-lg border border-slate-800/80 bg-[#0b111d] p-3.5">
+            <p className="text-[11px] text-slate-400">Detection Time</p>
+            <p className="mt-1 font-mono text-xs tabular-nums text-slate-200 truncate">
+              {new Date(detectionTime).toLocaleString()}
             </p>
           </div>
-          <ul className="space-y-2 text-xs leading-relaxed text-slate-200">
-            {rca.hypotheses.map((hyp, idx) => (
-              <li key={idx} className="rounded-lg bg-[#0b111d] border border-slate-800/90 p-3">
-                {hyp}
-              </li>
-            ))}
-          </ul>
+          <div className="rounded-lg border border-slate-800/80 bg-[#0b111d] p-3.5">
+            <p className="text-[11px] text-slate-400">Affected Log Entries</p>
+            <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-white">
+              {affectedCount.toLocaleString()} / {summary.totalEntries.toLocaleString()}
+            </p>
+          </div>
+          <div className="rounded-lg border border-slate-800/80 bg-[#0b111d] p-3.5">
+            <p className="text-[11px] text-slate-400">Investigation Status</p>
+            <p className="mt-1 text-sm font-semibold capitalize text-slate-100">
+              {investigation.status}
+            </p>
+          </div>
         </div>
-      </div>
+      </CollapsibleSection>
 
-      {/* Supporting Log Evidence */}
-      <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-5 space-y-4">
-        <div>
-          <h3 className="text-sm font-semibold text-white">Supporting Log Evidence</h3>
-          <p className="text-xs text-slate-400">
-            Click any cited line to jump directly to its full context in Log Explorer
-          </p>
-        </div>
+      {/* B. Event Timeline */}
+      <CollapsibleSection
+        kicker="Section B · Event Timeline"
+        title="Chronological Failure & Warning Sequence"
+        subtitle={`Showing ${timelineEvents.length} key timeline event(s). Click any event to jump to its raw log entry.`}
+        defaultOpen
+      >
+        <div className="max-h-80 overflow-y-auto pr-1 space-y-2">
+          {timelineEvents.map((ev) => {
+            const isCrit = ev.level === 'CRITICAL' || ev.level === 'FATAL';
+            const isErr = ev.level === 'ERROR';
+            const isWarn = ev.level === 'WARNING';
 
-        {rca.supportingEvidence.length === 0 ? (
-          <p className="text-xs text-slate-400">No specific log lines cited.</p>
-        ) : (
-          <div className="divide-y divide-slate-800/80">
-            {rca.supportingEvidence.map((ev, idx) => (
-              <div
-                key={`${ev.lineNumber}-${idx}`}
-                className="flex flex-wrap items-start justify-between gap-4 py-3"
+            return (
+              <button
+                key={ev.lineNumber}
+                type="button"
+                onClick={() => onInspectLine(ev.lineNumber)}
+                className="flex w-full items-start justify-between gap-4 rounded-lg border border-slate-800/80 bg-[#0b111d] px-3.5 py-2.5 text-left transition-colors hover:border-blue-500/50 hover:bg-slate-800/40"
               >
-                <div className="space-y-1 min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
-                    <span className="font-semibold text-blue-400">Line {ev.lineNumber}</span>
-                    <span className="text-slate-600" aria-hidden="true">·</span>
-                    <span className="text-orange-400">{ev.level}</span>
-                    <span className="text-slate-600" aria-hidden="true">·</span>
-                    <span className="text-slate-400 tabular-nums">{ev.timestamp}</span>
-                  </div>
-                  <p className="font-mono text-xs text-slate-200 break-words">{ev.excerpt}</p>
-                  <p className="text-xs text-slate-400">{ev.relevance}</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onInspectLine(ev.lineNumber)}
-                  className="rounded-md border border-slate-700 px-3 py-1.5 font-mono text-xs text-slate-200 transition-colors hover:border-blue-500 hover:text-blue-300 whitespace-nowrap shrink-0"
-                >
-                  Inspect L{ev.lineNumber}
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Pre-Failure Correlation Chains & Clusters */}
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
-        <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-5 space-y-4">
-          <div>
-            <h3 className="text-sm font-semibold text-white">Pre-Failure Correlation Chains</h3>
-            <p className="text-xs text-slate-400">
-              Sequences of precursor warnings and errors preceding critical failures
-            </p>
-          </div>
-          {correlationChains.length === 0 ? (
-            <p className="text-xs text-slate-400">No multi-step correlation chains detected.</p>
-          ) : (
-            <div className="space-y-3">
-              {correlationChains.map((ch) => {
-                const isOpen = expandedChain === ch.id || correlationChains.length === 1;
-                return (
-                  <div
-                    key={ch.id}
-                    className="rounded-lg border border-slate-800 bg-[#0b111d] p-3.5 space-y-2"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <div className="flex items-center gap-2 font-mono text-xs">
-                          <span className="font-semibold text-red-400">
-                            {ch.failureLevel} @ L{ch.failureLine}
-                          </span>
-                          <span className="text-slate-600">·</span>
-                          <span className="text-slate-400">{ch.failureService}</span>
-                          <span className="text-slate-600">·</span>
-                          <span className="tabular-nums text-slate-400">
-                            {ch.confidenceScore}% link
-                          </span>
-                        </div>
-                        <p className="mt-1 text-xs text-slate-200">{ch.failureMessage}</p>
-                      </div>
-                      {correlationChains.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => setExpandedChain(isOpen ? null : ch.id)}
-                          className="text-xs text-blue-400 hover:text-blue-300 whitespace-nowrap shrink-0"
-                        >
-                          {isOpen ? 'Hide' : `Trace (${ch.precedingEvents.length})`}
-                        </button>
-                      )}
-                    </div>
-
-                    {isOpen && ch.precedingEvents.length > 0 && (
-                      <div className="border-t border-slate-800 pt-2 space-y-1.5">
-                        {ch.precedingEvents.map((ev) => (
-                          <div
-                            key={ev.lineNumber}
-                            className="flex items-center justify-between gap-2 font-mono text-[11px] text-slate-400"
-                          >
-                            <span className="truncate">
-                              L{ev.lineNumber} [{ev.level}] {ev.service}: {ev.message}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => onInspectLine(ev.lineNumber)}
-                              className="text-blue-400 hover:underline whitespace-nowrap shrink-0"
-                            >
-                              {ev.deltaSeconds !== null ? `-${ev.deltaSeconds}s` : 'View'}
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-5 space-y-4">
-          <div>
-            <h3 className="text-sm font-semibold text-white">
-              Recurring Pattern Clusters &amp; Spikes
-            </h3>
-            <p className="text-xs text-slate-400">
-              TF-IDF similarity grouping and Z-score error surge detection ({anomalyList.length}{' '}
-              spike(s))
-            </p>
-          </div>
-
-          {errorClusters.length === 0 ? (
-            <p className="text-xs text-slate-400">No recurring error patterns found.</p>
-          ) : (
-            <div className="divide-y divide-slate-800/80">
-              {errorClusters.slice(0, 6).map((cluster) => (
-                <div key={cluster.id} className="py-2.5 space-y-1">
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="font-mono font-semibold text-orange-400">
-                      {cluster.level} · {cluster.count}x ({cluster.percentage}%)
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                    <span
+                      className={`font-semibold ${
+                        isCrit
+                          ? 'text-red-400'
+                          : isErr
+                            ? 'text-orange-400'
+                            : isWarn
+                              ? 'text-amber-400'
+                              : 'text-emerald-400'
+                      }`}
+                    >
+                      {ev.level}
                     </span>
-                    <span className="text-[11px] text-slate-400">{cluster.similarityGroup}</span>
+                    <span className="text-slate-600">·</span>
+                    <span className="text-slate-300">{ev.service}</span>
+                    <span className="text-slate-600">·</span>
+                    <span className="tabular-nums text-slate-400">
+                      {ev.timestamp ? ev.timestamp.replace('T', ' ').replace('Z', '') : 'No timestamp'}
+                    </span>
                   </div>
                   <p className="font-mono text-xs text-slate-200 break-words">
-                    {cluster.sampleMessage.slice(0, 180)}
+                    {ev.message}
                   </p>
-                  <div className="flex items-center justify-between text-[11px] text-slate-500">
-                    <span>Services: {cluster.services.join(', ')}</span>
+                </div>
+                <span className="font-mono text-[11px] text-blue-400 whitespace-nowrap shrink-0">
+                  L{ev.lineNumber} →
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </CollapsibleSection>
+
+      {/* C. Root Cause Analysis */}
+      <CollapsibleSection
+        kicker="Section C · Root Cause Analysis"
+        title={rca.probableRootCause}
+        subtitle={`Confidence: ${rca.confidence.level} (${rca.confidence.score}%) · ${anomalyList.length} anomaly spike(s) · ${correlationChains.length} correlation chain(s)`}
+        defaultOpen
+      >
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+            <div className="lg:col-span-2 space-y-4">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-300">
+                  Explanation of Reasoning &amp; Trigger
+                </h3>
+                <p className="mt-1.5 text-sm leading-relaxed text-slate-300">
+                  {rca.executiveSummary}
+                </p>
+                <p className="mt-2.5 rounded-lg border border-slate-800 bg-[#0b111d] p-3 font-mono text-xs text-slate-200">
+                  Trigger: {rca.triggerEvent}
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-800 bg-[#0b111d] p-4 space-y-3">
+              <div>
+                <p className="text-xs text-slate-400">Confidence Rationale</p>
+                <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-white">
+                  {rca.confidence.score}% · {rca.confidence.level}
+                </p>
+                <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
+                  {rca.confidence.rationale}
+                </p>
+              </div>
+              <div className="border-t border-slate-800 pt-3">
+                <p className="text-xs font-semibold text-slate-300">Alternative Explanations</p>
+                <ul className="mt-1.5 space-y-1 text-xs text-slate-400">
+                  {rca.alternativeCauses.map((alt, i) => (
+                    <li key={i}>• {alt}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div className="rounded-lg border border-slate-800 bg-[#0b111d] p-4 space-y-2.5">
+              <h3 className="text-xs font-semibold text-emerald-400">
+                Confirmed Observations (Direct Log Evidence)
+              </h3>
+              <ul className="space-y-2 text-xs leading-relaxed text-slate-200">
+                {rca.confirmedObservations.map((obs, idx) => (
+                  <li key={idx} className="border-b border-slate-800/60 pb-2 last:border-none last:pb-0">
+                    {obs}
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            <div className="rounded-lg border border-slate-800 bg-[#0b111d] p-4 space-y-2.5">
+              <h3 className="text-xs font-semibold text-purple-300">
+                Reasoned Hypotheses
+              </h3>
+              <ul className="space-y-2 text-xs leading-relaxed text-slate-200">
+                {rca.hypotheses.map((hyp, idx) => (
+                  <li key={idx} className="border-b border-slate-800/60 pb-2 last:border-none last:pb-0">
+                    {hyp}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+
+          {/* Supporting Log Evidence */}
+          <div className="space-y-3">
+            <h3 className="text-xs font-semibold text-slate-300">Supporting Log Evidence</h3>
+            <div className="divide-y divide-slate-800/80 rounded-lg border border-slate-800 bg-[#0b111d]">
+              {rca.supportingEvidence.length === 0 ? (
+                <p className="p-4 text-xs text-slate-400">No specific log lines cited.</p>
+              ) : (
+                rca.supportingEvidence.map((ev, idx) => (
+                  <div
+                    key={`${ev.lineNumber}-${idx}`}
+                    className="flex flex-wrap items-start justify-between gap-4 p-3.5"
+                  >
+                    <div className="space-y-1 min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+                        <span className="font-semibold text-blue-400">Line {ev.lineNumber}</span>
+                        <span className="text-slate-600">·</span>
+                        <span className="text-orange-400">{ev.level}</span>
+                        <span className="text-slate-600">·</span>
+                        <span className="text-slate-400 tabular-nums">{ev.timestamp}</span>
+                      </div>
+                      <p className="font-mono text-xs text-slate-200 break-words">{ev.excerpt}</p>
+                      <p className="text-xs text-slate-400">{ev.relevance}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onInspectLine(ev.lineNumber)}
+                      className="rounded-md border border-slate-700 px-3 py-1.5 font-mono text-xs text-slate-200 transition-colors hover:border-blue-500 hover:text-blue-300 whitespace-nowrap shrink-0"
+                    >
+                      Jump to L{ev.lineNumber}
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* Pattern Clusters Summary */}
+          {errorClusters.length > 0 && (
+            <div className="space-y-3">
+              <h3 className="text-xs font-semibold text-slate-300">
+                Recurring Error Clusters ({errorClusters.length})
+              </h3>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {errorClusters.slice(0, 4).map((cluster) => (
+                  <div
+                    key={cluster.id}
+                    className="rounded-lg border border-slate-800 bg-[#0b111d] p-3.5 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between text-xs font-mono">
+                      <span className="font-semibold text-orange-400">
+                        {cluster.level} · {cluster.count}x ({cluster.percentage}%)
+                      </span>
+                      <span className="text-slate-400">{cluster.similarityGroup}</span>
+                    </div>
+                    <p className="font-mono text-xs text-slate-200 break-words">
+                      {cluster.sampleMessage.slice(0, 160)}
+                    </p>
                     {cluster.sampleLines[0] && (
                       <button
                         type="button"
                         onClick={() => onInspectLine(cluster.sampleLines[0])}
-                        className="font-mono text-blue-400 hover:underline"
+                        className="font-mono text-[11px] text-blue-400 hover:underline"
                       >
-                        Jump L{cluster.sampleLines[0]}
+                        Inspect Line {cluster.sampleLines[0]} →
                       </button>
                     )}
                   </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           )}
         </div>
-      </div>
+      </CollapsibleSection>
 
-      {/* Recommendations */}
-      <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-6 space-y-5">
-        <div>
-          <h3 className="text-base font-semibold text-white">
-            Debugging Steps, Solutions &amp; Prevention
-          </h3>
-          <p className="text-xs text-slate-400">
-            Actionable remediation guidance. Commands and fixes are advisory only and never executed automatically.
-          </p>
-        </div>
-
-        <div className="space-y-5">
+      {/* D. Recommended Actions */}
+      <CollapsibleSection
+        kicker="Section D · Recommended Actions"
+        title="Debugging Steps, Potential Solutions & Prevention"
+        subtitle="Advisory engineering actions grounded in the identified failure pattern."
+        defaultOpen
+      >
+        <div className="space-y-4">
           {rca.recommendations.map((rec, idx) => (
             <div
               key={idx}
-              className="rounded-xl border border-slate-800 bg-[#0b111d] p-5 space-y-4"
+              className="rounded-lg border border-slate-800 bg-[#0b111d] p-4 space-y-4"
             >
               <div>
-                <h4 className="text-sm font-semibold text-white">
+                <h3 className="text-sm font-semibold text-white">
                   {idx + 1}. {rec.title}
-                </h4>
+                </h3>
                 <p className="mt-1 text-xs leading-relaxed text-slate-300">{rec.explanation}</p>
               </div>
 
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-3 border-t border-slate-800/80 pt-4">
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-3 border-t border-slate-800/80 pt-3">
                 <div className="space-y-1.5">
                   <p className="text-xs font-semibold text-blue-400">Debugging Steps</p>
                   <ul className="space-y-1.5 text-xs text-slate-300">
@@ -387,7 +469,7 @@ export function RootCauseView({
                 </div>
 
                 <div className="space-y-1.5">
-                  <p className="text-xs font-semibold text-emerald-400">Possible Solutions</p>
+                  <p className="text-xs font-semibold text-emerald-400">Potential Solutions</p>
                   <ul className="space-y-1.5 text-xs text-slate-300">
                     {rec.possibleSolutions.map((sol, i) => (
                       <li key={i}>• {sol}</li>
@@ -396,7 +478,7 @@ export function RootCauseView({
                 </div>
 
                 <div className="space-y-1.5">
-                  <p className="text-xs font-semibold text-purple-400">Prevention</p>
+                  <p className="text-xs font-semibold text-purple-300">Prevention</p>
                   <ul className="space-y-1.5 text-xs text-slate-300">
                     {rec.preventionSteps.map((prev, i) => (
                       <li key={i}>• {prev}</li>
@@ -407,7 +489,7 @@ export function RootCauseView({
             </div>
           ))}
         </div>
-      </div>
+      </CollapsibleSection>
     </div>
   );
 }

@@ -1,19 +1,22 @@
-import { ArrowUpRight, FileText, ShieldCheck, Upload } from 'lucide-react';
+import { ArrowUpRight, CheckCircle2, FileText, ShieldAlert, ShieldCheck, Upload } from 'lucide-react';
 import type {
   InvestigationListItem,
   InvestigationRecord,
   SampleLogMeta,
 } from '../types/logsense';
 import { ErrorTrendChart, SeverityDistributionChart } from './Charts';
+import { DashboardSkeleton } from './Skeletons';
 
 interface OverviewViewProps {
   investigation: InvestigationRecord | null;
   history: InvestigationListItem[];
   samples: SampleLogMeta[];
   loading: boolean;
+  bootstrapping: boolean;
   onNavigate: (tab: string) => void;
   onOpenInvestigation: (id: string) => void;
   onRunSample: (sampleId: string) => void;
+  onInspectLine: (lineNumber: number) => void;
 }
 
 export function OverviewView({
@@ -21,17 +24,24 @@ export function OverviewView({
   history,
   samples,
   loading,
+  bootstrapping,
   onNavigate,
   onOpenInvestigation,
   onRunSample,
+  onInspectLine,
 }: OverviewViewProps) {
+  if (bootstrapping) {
+    return <DashboardSkeleton />;
+  }
+
   if (!investigation) {
     return (
       <div className="space-y-8">
-        <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-8">
-          <div className="max-w-3xl space-y-4">
+        <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-8 space-y-6">
+          <div className="max-w-3xl space-y-3">
+            <p className="text-xs font-medium text-blue-400">Observability Onboarding</p>
             <h2 className="text-2xl font-semibold tracking-tight text-white">
-              Diagnose production incidents from raw logs in seconds
+              Understand why production failures happen, not just when
             </h2>
             <p className="text-sm leading-relaxed text-slate-300">
               Upload any <span className="font-mono text-slate-100">.log</span>,{' '}
@@ -40,43 +50,65 @@ export function OverviewView({
               cluster recurring errors, correlate pre-failure signals, and generate a structured root
               cause analysis report.
             </p>
-            <div className="flex flex-wrap items-center gap-3 pt-2">
-              <button
-                type="button"
-                onClick={() => onNavigate('upload')}
-                className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
-              >
-                <Upload className="h-4 w-4" />
-                Upload Log File
-              </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-3 border-t border-slate-800/80 pt-5">
+            <div className="space-y-1">
+              <p className="text-xs font-semibold text-white">01. Ingest &amp; Scrub</p>
+              <p className="text-xs text-slate-400">
+                Drop logs or run a realistic sample scenario with automatic credential redaction.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <p className="text-xs font-semibold text-white">02. Correlate &amp; Diagnose</p>
+              <p className="text-xs text-slate-400">
+                Inspect TF-IDF error clusters, spike anomalies, timeline chains, and AI root cause analysis.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <p className="text-xs font-semibold text-white">03. Interrogate &amp; Export</p>
+              <p className="text-xs text-slate-400">
+                Ask grounded follow-up questions with line citations and download PDF incident reports.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => onNavigate('upload')}
+              className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
+            >
+              <Upload className="h-4 w-4" />
+              New Investigation
+            </button>
+            {history.length > 0 && (
               <button
                 type="button"
                 onClick={() => onNavigate('history')}
                 className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-[#151e30] px-4 py-2.5 text-sm font-medium text-slate-200 transition-colors hover:border-slate-600 hover:text-white whitespace-nowrap shrink-0"
               >
-                View Saved Investigations ({history.length})
+                Reopen Saved Investigation ({history.length})
               </button>
-            </div>
+            )}
           </div>
         </div>
 
         <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h3 className="text-base font-semibold text-white">
-                Quick-Start Incident Scenarios
-              </h3>
-              <p className="text-xs text-slate-400">
-                Launch a realistic failure dataset through the full parsing, pattern detection, and root cause pipeline.
-              </p>
-            </div>
+          <div>
+            <h3 className="text-base font-semibold text-white">
+              Quick-Start Incident Scenarios
+            </h3>
+            <p className="text-xs text-slate-400">
+              Launch a realistic failure dataset through the full parsing, pattern detection, and root cause pipeline.
+            </p>
           </div>
 
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
             {samples.map((sample) => (
               <div
                 key={sample.id}
-                className="flex flex-col justify-between rounded-xl border border-slate-800 bg-[#0f1624] p-5"
+                className="flex flex-col justify-between rounded-xl border border-slate-800 bg-[#0f1624] p-5 transition-colors hover:border-slate-700"
               >
                 <div className="space-y-2">
                   <div className="flex items-center gap-2 text-xs text-slate-400">
@@ -109,13 +141,100 @@ export function OverviewView({
     );
   }
 
-  const { summary, timeSeries, anomalies, errorClusters, rootCauseReport, redaction } =
+  const { summary, timeSeries, anomalies, errorClusters, rootCauseReport, redaction, logEntries } =
     investigation;
   const criticalTotal = summary.severityCounts.CRITICAL + summary.severityCounts.FATAL;
   const spikeCount = anomalies.filter((a) => a.isAnomaly).length;
 
+  const healthState =
+    criticalTotal > 0
+      ? {
+          label: 'Degraded — Critical Failures Detected',
+          tone: 'text-red-400',
+          icon: ShieldAlert,
+        }
+      : summary.severityCounts.ERROR > 0
+        ? {
+            label: 'Warning — Active Application Errors',
+            tone: 'text-amber-400',
+            icon: ShieldAlert,
+          }
+        : {
+            label: 'Healthy — No Errors Detected',
+            tone: 'text-emerald-400',
+            icon: CheckCircle2,
+          };
+
+  const HealthIcon = healthState.icon;
+
+  const recentDetectedErrors = logEntries
+    .filter(
+      (e) =>
+        e.level === 'FATAL' ||
+        e.level === 'CRITICAL' ||
+        e.level === 'ERROR' ||
+        e.level === 'WARNING'
+    )
+    .slice(0, 6);
+
   return (
     <div className="space-y-6">
+      {/* Application Health Overview */}
+      <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1.5 max-w-3xl">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className={`inline-flex items-center gap-1.5 font-semibold ${healthState.tone}`}>
+                <HealthIcon className="h-3.5 w-3.5" />
+                {healthState.label}
+              </span>
+              <span className="text-slate-600" aria-hidden="true">·</span>
+              <span className="text-slate-400">
+                Status:{' '}
+                <span className="font-medium text-slate-200 capitalize">
+                  {investigation.status}
+                </span>
+              </span>
+              <span className="text-slate-600" aria-hidden="true">·</span>
+              <span className="font-mono tabular-nums text-slate-400">
+                Confidence {rootCauseReport.confidence.score}% ({rootCauseReport.confidence.level})
+              </span>
+              {redaction.redactionCount > 0 && (
+                <>
+                  <span className="text-slate-600" aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1 text-emerald-400">
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    {redaction.redactionCount} secret(s) redacted
+                  </span>
+                </>
+              )}
+            </div>
+            <h2 className="text-base font-semibold text-white">
+              {rootCauseReport.probableRootCause}
+            </h2>
+            <p className="text-xs leading-relaxed text-slate-300">
+              {rootCauseReport.executiveSummary}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onNavigate('root-cause')}
+              className="rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
+            >
+              Open Investigation Workspace
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('upload')}
+              className="rounded-lg border border-slate-700 bg-[#151e30] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-slate-600 whitespace-nowrap shrink-0"
+            >
+              New Investigation
+            </button>
+          </div>
+        </div>
+      </div>
+
       {/* KPI Strip */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-4">
@@ -129,27 +248,27 @@ export function OverviewView({
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-4">
-          <p className="text-xs text-slate-400">Total Errors</p>
+          <p className="text-xs text-slate-400">Error Count</p>
           <p className="mt-1.5 font-mono text-2xl font-semibold tabular-nums text-orange-400">
             {summary.severityCounts.ERROR.toLocaleString()}
           </p>
           <p className="mt-1 text-xs text-slate-500 font-mono tabular-nums">
-            {summary.errorRatePercent}% failure rate
+            {summary.errorRatePercent}% overall error rate
           </p>
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-4">
-          <p className="text-xs text-slate-400">Total Warnings</p>
+          <p className="text-xs text-slate-400">Warning Count</p>
           <p className="mt-1.5 font-mono text-2xl font-semibold tabular-nums text-amber-400">
             {summary.severityCounts.WARNING.toLocaleString()}
           </p>
           <p className="mt-1 text-xs text-slate-500 font-mono tabular-nums">
-            {errorClusters.length} error/warning clusters
+            {errorClusters.length} grouped pattern(s)
           </p>
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-4">
-          <p className="text-xs text-slate-400">Critical &amp; Fatal</p>
+          <p className="text-xs text-slate-400">Critical Incidents</p>
           <p className="mt-1.5 font-mono text-2xl font-semibold tabular-nums text-red-400">
             {criticalTotal.toLocaleString()}
           </p>
@@ -159,64 +278,14 @@ export function OverviewView({
         </div>
       </div>
 
-      {/* Probable Root Cause Spotlight */}
-      <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-5">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="space-y-1.5 max-w-3xl">
-            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
-              <span className="font-medium text-blue-400">
-                {rootCauseReport.mode === 'gemini'
-                  ? `Gemini Root Cause Assessment (${rootCauseReport.modelName})`
-                  : 'Local Rule-Based Assessment'}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums">
-                Confidence: {rootCauseReport.confidence.level} ({rootCauseReport.confidence.score}%)
-              </span>
-              {redaction.redactionCount > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="inline-flex items-center gap-1 text-emerald-400">
-                    <ShieldCheck className="h-3.5 w-3.5" />
-                    {redaction.redactionCount} secret(s) scrubbed
-                  </span>
-                </>
-              )}
-            </div>
-            <h3 className="text-base font-semibold text-white">
-              {rootCauseReport.probableRootCause}
-            </h3>
-            <p className="text-sm text-slate-300">{rootCauseReport.executiveSummary}</p>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => onNavigate('root-cause')}
-              className="rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
-            >
-              Inspect Full RCA
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('assistant')}
-              className="rounded-lg border border-slate-700 bg-[#151e30] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-slate-600 whitespace-nowrap shrink-0"
-            >
-              Ask AI Assistant
-            </button>
-          </div>
-        </div>
-      </div>
-
       {/* Charts Row */}
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
         <div className="xl:col-span-2 rounded-xl border border-slate-800 bg-[#0f1624] p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h3 className="text-sm font-semibold text-white">Error Trends Over Time</h3>
-              <p className="text-xs text-slate-400">
-                Time-bucketed log volume with Z-score anomaly spikes highlighted
-              </p>
-            </div>
+          <div>
+            <h3 className="text-sm font-semibold text-white">Error Frequency Graph</h3>
+            <p className="text-xs text-slate-400">
+              Time-bucketed log volume with Z-score anomaly spikes highlighted
+            </p>
           </div>
           <ErrorTrendChart timeSeries={timeSeries} anomalies={anomalies} />
         </div>
@@ -235,11 +304,11 @@ export function OverviewView({
         </div>
       </div>
 
-      {/* Services & Recent Investigations */}
+      {/* Recent Detected Errors & Recent Investigations */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-5 space-y-4">
           <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-white">Service Impact Breakdown</h3>
+            <h3 className="text-sm font-semibold text-white">Recent Detected Errors</h3>
             <button
               type="button"
               onClick={() => onNavigate('explorer')}
@@ -248,34 +317,50 @@ export function OverviewView({
               Open Log Explorer
             </button>
           </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-800 text-slate-400">
-                  <th className="py-2 font-medium">Service</th>
-                  <th className="py-2 text-right font-medium">Entries</th>
-                  <th className="py-2 text-right font-medium">Errors / Crit</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {summary.services.slice(0, 8).map((svc) => (
-                  <tr key={svc.name} className="hover:bg-slate-800/30">
-                    <td className="py-2.5 font-mono text-slate-200">{svc.name}</td>
-                    <td className="py-2.5 text-right font-mono tabular-nums text-slate-300">
-                      {svc.count.toLocaleString()}
-                    </td>
-                    <td
-                      className={`py-2.5 text-right font-mono tabular-nums ${
-                        svc.errorCount > 0 ? 'text-orange-400 font-medium' : 'text-slate-500'
-                      }`}
-                    >
-                      {svc.errorCount.toLocaleString()}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          {recentDetectedErrors.length === 0 ? (
+            <p className="text-xs text-slate-400">
+              No warnings, errors, or critical events in this log file.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-800/70">
+              {recentDetectedErrors.map((errEntry) => (
+                <div
+                  key={errEntry.lineNumber}
+                  className="flex items-start justify-between gap-3 py-2.5"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-2 font-mono text-[11px]">
+                      <span
+                        className={`font-semibold ${
+                          errEntry.level === 'CRITICAL' || errEntry.level === 'FATAL'
+                            ? 'text-red-400'
+                            : errEntry.level === 'ERROR'
+                              ? 'text-orange-400'
+                              : 'text-amber-400'
+                        }`}
+                      >
+                        {errEntry.level}
+                      </span>
+                      <span className="text-slate-600">·</span>
+                      <span className="text-slate-400">{errEntry.service}</span>
+                      <span className="text-slate-600">·</span>
+                      <span className="text-slate-500 tabular-nums">L{errEntry.lineNumber}</span>
+                    </div>
+                    <p className="truncate font-mono text-xs text-slate-200">
+                      {errEntry.message}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onInspectLine(errEntry.lineNumber)}
+                    className="rounded-md border border-slate-700 px-2.5 py-1 font-mono text-[11px] text-slate-300 hover:border-blue-500 hover:text-blue-300 whitespace-nowrap shrink-0"
+                  >
+                    Inspect
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-5 space-y-4">
@@ -292,23 +377,24 @@ export function OverviewView({
           {history.length === 0 ? (
             <p className="text-xs text-slate-400">No previous investigations saved yet.</p>
           ) : (
-            <div className="divide-y divide-slate-800/70">
-              {history.slice(0, 5).map((item) => (
+            <div className="grid grid-cols-1 gap-2.5">
+              {history.slice(0, 4).map((item) => (
                 <div
                   key={item.id}
-                  className="flex items-center justify-between gap-3 py-2.5"
+                  className="flex items-center justify-between gap-3 rounded-lg border border-slate-800/90 bg-[#0b111d] px-3.5 py-2.5 transition-colors hover:border-slate-700"
                 >
                   <div className="min-w-0">
                     <button
                       type="button"
                       onClick={() => onOpenInvestigation(item.id)}
-                      className="flex items-center gap-2 text-left text-xs font-medium text-slate-100 hover:text-blue-400 truncate max-w-[260px]"
+                      className="flex items-center gap-2 text-left text-xs font-medium text-slate-100 hover:text-blue-400 truncate max-w-[280px]"
                     >
                       <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                       <span className="truncate">{item.fileName}</span>
                     </button>
                     <p className="mt-0.5 text-[11px] text-slate-500 font-mono tabular-nums">
-                      {item.totalEntries} entries · {item.errorCount} err · {item.criticalCount} crit
+                      {item.totalEntries} entries · {item.errorCount} err · {item.criticalCount} crit ·{' '}
+                      <span className="capitalize">{item.status}</span>
                     </p>
                   </div>
                   <button

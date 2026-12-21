@@ -1,20 +1,33 @@
 import { useRef, useState, type DragEvent } from 'react';
-import { ArrowUpRight, FileUp, ShieldCheck, Terminal } from 'lucide-react';
+import { ArrowUpRight, FileText, FileUp, FolderSearch, ShieldCheck, Terminal, X } from 'lucide-react';
 import type { SampleLogMeta } from '../types/logsense';
+import { AnalysisProgressPanel, type PipelineProgressState } from './AnalysisProgressPanel';
 
 interface UploadViewProps {
   samples: SampleLogMeta[];
   geminiConfigured: boolean;
+  defaultMode: 'auto' | 'local';
   loading: boolean;
+  progress: PipelineProgressState | null;
   onUploadFile: (file: File, mode: 'auto' | 'local') => void;
   onAnalyzePaste: (fileName: string, content: string, mode: 'auto' | 'local') => void;
   onRunSample: (sampleId: string, mode: 'auto' | 'local') => void;
 }
 
+interface FilePreviewMeta {
+  name: string;
+  sizeBytes: number;
+  ext: string;
+  estimatedLines: number;
+  sampleLines: string[];
+}
+
 export function UploadView({
   samples,
   geminiConfigured,
+  defaultMode,
   loading,
+  progress,
   onUploadFile,
   onAnalyzePaste,
   onRunSample,
@@ -22,10 +35,11 @@ export function UploadView({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [inputTab, setInputTab] = useState<'file' | 'paste'>('file');
   const [analysisMode, setAnalysisMode] = useState<'auto' | 'local'>(
-    geminiConfigured ? 'auto' : 'local'
+    geminiConfigured ? defaultMode : 'local'
   );
   const [dragActive, setDragActive] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [filePreview, setFilePreview] = useState<FilePreviewMeta | null>(null);
   const [pasteFileName, setPasteFileName] = useState('service-incident.log');
   const [pasteContent, setPasteContent] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
@@ -35,17 +49,46 @@ export function UploadView({
     const ext = file.name.toLowerCase().split('.').pop() ?? '';
     if (!['log', 'txt', 'csv'].includes(ext)) {
       setLocalError('Unsupported format. Please select a .log, .txt, or .csv file.');
+      setSelectedFile(null);
+      setFilePreview(null);
       return;
     }
     if (file.size === 0) {
       setLocalError('The selected file is empty.');
+      setSelectedFile(null);
+      setFilePreview(null);
       return;
     }
     if (file.size > 15 * 1024 * 1024) {
       setLocalError('File exceeds the 15 MB maximum upload limit.');
+      setSelectedFile(null);
+      setFilePreview(null);
       return;
     }
+
     setSelectedFile(file);
+
+    // Read a bounded slice client-side for immediate file metadata preview
+    const slice = file.slice(0, 128 * 1024);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = typeof reader.result === 'string' ? reader.result : '';
+      const lines = text.replace(/\r\n/g, '\n').split('\n').filter((l) => l.trim().length > 0);
+      const avgBytesPerLine = lines.length > 0 ? slice.size / lines.length : 120;
+      const estimatedLines =
+        file.size <= slice.size
+          ? lines.length
+          : Math.max(lines.length, Math.round(file.size / Math.max(30, avgBytesPerLine)));
+
+      setFilePreview({
+        name: file.name,
+        sizeBytes: file.size,
+        ext: ext.toUpperCase(),
+        estimatedLines,
+        sampleLines: lines.slice(0, 6).map((l) => l.slice(0, 180)),
+      });
+    };
+    reader.readAsText(slice);
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
@@ -57,15 +100,17 @@ export function UploadView({
 
   return (
     <div className="space-y-8">
+      {loading && progress && <AnalysisProgressPanel progress={progress} />}
+
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
         <div className="xl:col-span-2 rounded-xl border border-slate-800 bg-[#0f1624] p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h2 className="text-lg font-semibold text-white">Ingest Application Logs</h2>
+              <h2 className="text-lg font-semibold text-white">New Investigation</h2>
               <p className="text-xs text-slate-400">
-                Supports <span className="font-mono text-slate-300">.log</span>,{' '}
-                <span className="font-mono text-slate-300">.txt</span>, and{' '}
-                <span className="font-mono text-slate-300">.csv</span> up to 15 MB. Credentials and tokens are scrubbed before analysis.
+                Upload <span className="font-mono text-slate-300">.log</span>,{' '}
+                <span className="font-mono text-slate-300">.txt</span>, or{' '}
+                <span className="font-mono text-slate-300">.csv</span> logs up to 15 MB. You will be taken directly to the Investigation Workspace once complete.
               </p>
             </div>
 
@@ -110,29 +155,27 @@ export function UploadView({
                 }}
                 onDragLeave={() => setDragActive(false)}
                 onDrop={handleDrop}
-                onClick={() => fileInputRef.current?.click()}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') fileInputRef.current?.click();
-                }}
-                className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-12 text-center transition-colors ${
+                className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-12 text-center transition-colors ${
                   dragActive
                     ? 'border-blue-500 bg-blue-500/10'
                     : 'border-slate-700 bg-[#0b111d] hover:border-slate-500'
                 }`}
               >
-                <FileUp className="h-8 w-8 text-blue-400" />
+                <FileUp className="h-9 w-9 text-blue-400" />
                 <p className="mt-3 text-sm font-medium text-white">
-                  {selectedFile
-                    ? selectedFile.name
-                    : 'Drag & drop an application log file, or click to browse'}
+                  Drag &amp; drop an application log file here
                 </p>
-                <p className="mt-1 text-xs text-slate-400 font-mono tabular-nums">
-                  {selectedFile
-                    ? `${(selectedFile.size / 1024).toFixed(1)} KB ready for analysis`
-                    : 'Accepted: .log, .txt, .csv (JSON lines, syslog, stack traces supported)'}
+                <p className="mt-1 text-xs text-slate-400">
+                  Accepted formats: .log, .txt, .csv (JSON-lines, syslog, multi-line stack traces)
                 </p>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="mt-4 inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-[#151e30] px-4 py-2 text-xs font-medium text-slate-100 transition-colors hover:border-blue-500 hover:text-white"
+                >
+                  <FolderSearch className="h-3.5 w-3.5 text-blue-400" />
+                  Browse Files
+                </button>
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -145,6 +188,48 @@ export function UploadView({
                 />
               </div>
 
+              {/* File Metadata Preview */}
+              {filePreview && (
+                <div className="rounded-xl border border-slate-800 bg-[#0b111d] p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <FileText className="h-4 w-4 text-blue-400 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="truncate font-mono text-xs font-semibold text-white">
+                          {filePreview.name}
+                        </p>
+                        <p className="font-mono text-[11px] tabular-nums text-slate-400">
+                          {filePreview.ext} · {(filePreview.sizeBytes / 1024).toFixed(1)} KB · ~
+                          {filePreview.estimatedLines.toLocaleString()} lines
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedFile(null);
+                        setFilePreview(null);
+                      }}
+                      aria-label="Clear selected file"
+                      className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  {filePreview.sampleLines.length > 0 && (
+                    <div className="rounded-lg border border-slate-800/80 bg-[#090d16] p-3 font-mono text-[11px] text-slate-300 space-y-1 overflow-x-auto">
+                      {filePreview.sampleLines.map((line, i) => (
+                        <div key={i} className="truncate">
+                          <span className="mr-2 text-slate-600 select-none">{i + 1}</span>
+                          {line}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div className="flex items-center gap-2 text-xs text-slate-400">
                   <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0" />
@@ -156,7 +241,7 @@ export function UploadView({
                   onClick={() => selectedFile && onUploadFile(selectedFile, analysisMode)}
                   className="rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
                 >
-                  {loading ? 'Analyzing Logs...' : 'Run LogSense Analysis'}
+                  {loading ? 'Analyzing Logs...' : 'Start Investigation'}
                 </button>
               </div>
             </div>
@@ -221,7 +306,7 @@ export function UploadView({
               onClick={() => setAnalysisMode('auto')}
               className={`w-full rounded-lg border p-3.5 text-left transition-colors ${
                 analysisMode === 'auto'
-                  ? 'border-blue-500 bg-blue-500/10'
+                  ? 'border-blue-500 bg-gradient-to-br from-blue-500/15 to-purple-500/10'
                   : 'border-slate-800 bg-[#0b111d] hover:border-slate-700'
               }`}
             >
@@ -274,14 +359,14 @@ export function UploadView({
         <div className="flex items-center gap-2">
           <Terminal className="h-4 w-4 text-blue-400" />
           <h3 className="text-base font-semibold text-white">
-            Test with Built-In Realistic Incident Logs
+            Sample Log Demonstrations
           </h3>
         </div>
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {samples.map((sample) => (
             <div
               key={sample.id}
-              className="flex flex-col justify-between rounded-xl border border-slate-800 bg-[#0f1624] p-5"
+              className="flex flex-col justify-between rounded-xl border border-slate-800 bg-[#0f1624] p-5 transition-colors hover:border-slate-700"
             >
               <div className="space-y-2">
                 <div className="flex items-center gap-2 text-xs text-slate-400">

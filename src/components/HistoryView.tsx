@@ -25,7 +25,8 @@ export function HistoryView({
     return history.filter(
       (item) =>
         item.fileName.toLowerCase().includes(q) ||
-        item.probableRootCause.toLowerCase().includes(q)
+        item.probableRootCause.toLowerCase().includes(q) ||
+        item.status.toLowerCase().includes(q)
     );
   }, [history, query]);
 
@@ -35,7 +36,7 @@ export function HistoryView({
         <div>
           <h2 className="text-base font-semibold text-white">Investigation History (SQLite)</h2>
           <p className="text-xs text-slate-400">
-            Reopen saved analyses, review past root causes, or export PDF reports.
+            Reopen saved investigations, check incident statuses, or remove old entries.
           </p>
         </div>
 
@@ -45,7 +46,7 @@ export function HistoryView({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter by file or root cause..."
+            placeholder="Filter by file, root cause, or status..."
             className="w-full rounded-lg border border-slate-700 bg-[#0b111d] py-2 pl-9 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
           />
         </div>
@@ -79,10 +80,10 @@ export function HistoryView({
                 <tr className="border-b border-slate-800 bg-[#0b111d] text-slate-400">
                   <th className="px-4 py-3 font-medium">File &amp; Timestamp</th>
                   <th className="px-4 py-3 font-medium">Probable Root Cause</th>
+                  <th className="px-4 py-3 font-medium">Status</th>
                   <th className="px-4 py-3 text-right font-medium">Entries</th>
                   <th className="px-4 py-3 text-right font-medium">Errors</th>
                   <th className="px-4 py-3 text-right font-medium">Critical</th>
-                  <th className="px-4 py-3 font-medium">Mode</th>
                   <th className="px-4 py-3 text-right font-medium">Actions</th>
                 </tr>
               </thead>
@@ -101,11 +102,25 @@ export function HistoryView({
                           {item.fileName}
                         </div>
                         <div className="mt-0.5 text-[11px] text-slate-500 font-mono tabular-nums">
-                          {new Date(item.createdAt).toLocaleString()} · {item.fileFormat.toUpperCase()}
+                          {new Date(item.createdAt).toLocaleString()} · {item.fileFormat.toUpperCase()} ·{' '}
+                          {item.analysisMode === 'gemini' ? 'Gemini' : 'Local'}
                         </div>
                       </td>
                       <td className="px-4 py-3 max-w-md text-slate-300">
                         <p className="line-clamp-2">{item.probableRootCause}</p>
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap capitalize">
+                        <span
+                          className={`font-medium ${
+                            item.status === 'resolved'
+                              ? 'text-emerald-400'
+                              : item.status === 'investigating'
+                                ? 'text-blue-400'
+                                : 'text-amber-400'
+                          }`}
+                        >
+                          {item.status}
+                        </span>
                       </td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-300">
                         {item.totalEntries.toLocaleString()}
@@ -115,10 +130,6 @@ export function HistoryView({
                       </td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums text-red-400">
                         {item.criticalCount.toLocaleString()}
-                      </td>
-                      <td className="px-4 py-3 text-slate-300 whitespace-nowrap">
-                        {item.analysisMode === 'gemini' ? 'Gemini AI' : 'Local Rules'} ·{' '}
-                        {item.confidenceLevel}
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="inline-flex items-center gap-2">

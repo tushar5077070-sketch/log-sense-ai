@@ -92,6 +92,7 @@ test('errorDetector, patternDetector, and local rootCauseEngine produce correlat
     fileName: '03_memory_overload.log',
     fileFormat: 'log',
     fileSizeBytes: raw.length,
+    status: 'investigating',
     createdAt: new Date().toISOString(),
     summary,
     timeSeries,

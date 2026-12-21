@@ -162,11 +162,39 @@ export interface ChatMessage {
   createdAt: string;
 }
 
+export type InvestigationStatus = 'open' | 'investigating' | 'resolved';
+
+export type AnalysisStageId =
+  | 'reading'
+  | 'parsing'
+  | 'patterns'
+  | 'correlating'
+  | 'root-cause'
+  | 'recommendations';
+
+export interface AnalysisProgressEvent {
+  type: 'progress' | 'complete' | 'error';
+  stage?: AnalysisStageId;
+  label?: string;
+  detail?: string;
+  percent?: number;
+  investigation?: InvestigationRecord;
+  error?: string;
+}
+
+export interface WorkspaceSettings {
+  defaultAnalysisMode: 'auto' | 'local';
+  explorerPageSize: 25 | 50 | 100 | 250;
+  timestampFormat: 'utc' | 'local';
+  showNormalizedTemplates: boolean;
+}
+
 export interface InvestigationRecord {
   id: string;
   fileName: string;
   fileFormat: string;
   fileSizeBytes: number;
+  status: InvestigationStatus;
   createdAt: string;
   summary: LogSummaryStats;
   timeSeries: TimeSeriesBucket[];
@@ -184,6 +212,7 @@ export interface InvestigationListItem {
   fileName: string;
   fileFormat: string;
   fileSizeBytes: number;
+  status: InvestigationStatus;
   createdAt: string;
   totalEntries: number;
   errorCount: number;

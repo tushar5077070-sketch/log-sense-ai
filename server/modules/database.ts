@@ -5,6 +5,7 @@ import type {
   ChatMessage,
   InvestigationListItem,
   InvestigationRecord,
+  InvestigationStatus,
 } from '../../src/types/logsense.js';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -29,6 +30,7 @@ function getDb(): DatabaseSync {
       file_name TEXT NOT NULL,
       file_format TEXT NOT NULL,
       file_size_bytes INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'investigating',
       created_at TEXT NOT NULL,
       total_entries INTEGER NOT NULL,
       error_count INTEGER NOT NULL,
@@ -57,6 +59,12 @@ function getDb(): DatabaseSync {
       ON chat_messages(investigation_id, created_at ASC);
   `);
 
+  // Safe migration for existing databases created before status column existed
+  const cols = db.prepare(`PRAGMA table_info(investigations)`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'status')) {
+    db.exec(`ALTER TABLE investigations ADD COLUMN status TEXT NOT NULL DEFAULT 'investigating';`);
+  }
+
   dbInstance = db;
   return db;
 }
@@ -69,16 +77,17 @@ export function saveInvestigation(record: InvestigationRecord): void {
   const db = getDb();
   const compactRecord: InvestigationRecord = {
     ...record,
+    status: record.status ?? 'investigating',
     logEntries: record.logEntries.slice(0, 3000),
     chatMessages: [],
   };
 
   const stmt = db.prepare(`
     INSERT OR REPLACE INTO investigations (
-      id, file_name, file_format, file_size_bytes, created_at,
+      id, file_name, file_format, file_size_bytes, status, created_at,
       total_entries, error_count, critical_count, warning_count,
       analysis_mode, probable_root_cause, confidence_level, payload_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const errorCount = record.summary.severityCounts.ERROR;
@@ -91,6 +100,7 @@ export function saveInvestigation(record: InvestigationRecord): void {
     record.fileName,
     record.fileFormat,
     record.fileSizeBytes,
+    compactRecord.status,
     record.createdAt,
     record.summary.totalEntries,
     errorCount,
@@ -110,7 +120,7 @@ export function listInvestigations(): InvestigationListItem[] {
   const db = getDb();
   const stmt = db.prepare(`
     SELECT
-      id, file_name, file_format, file_size_bytes, created_at,
+      id, file_name, file_format, file_size_bytes, status, created_at,
       total_entries, error_count, critical_count, warning_count,
       analysis_mode, probable_root_cause, confidence_level
     FROM investigations
@@ -123,6 +133,7 @@ export function listInvestigations(): InvestigationListItem[] {
     file_name: string;
     file_format: string;
     file_size_bytes: number;
+    status: InvestigationStatus | null;
     created_at: string;
     total_entries: number;
     error_count: number;
@@ -138,6 +149,7 @@ export function listInvestigations(): InvestigationListItem[] {
     fileName: r.file_name,
     fileFormat: r.file_format,
     fileSizeBytes: r.file_size_bytes,
+    status: r.status ?? 'investigating',
     createdAt: r.created_at,
     totalEntries: r.total_entries,
     errorCount: r.error_count,
@@ -154,11 +166,15 @@ export function listInvestigations(): InvestigationListItem[] {
  */
 export function getInvestigationById(id: string): InvestigationRecord | null {
   const db = getDb();
-  const stmt = db.prepare(`SELECT payload_json FROM investigations WHERE id = ?`);
-  const row = stmt.get(id) as { payload_json: string } | undefined;
+  const stmt = db.prepare(`SELECT status, payload_json FROM investigations WHERE id = ?`);
+  const row = stmt.get(id) as
+    | { status: InvestigationStatus | null; payload_json: string }
+    | undefined;
   if (!row) return null;
 
   const parsed = JSON.parse(row.payload_json) as InvestigationRecord;
+  parsed.status = row.status ?? parsed.status ?? 'investigating';
+
   const chatStmt = db.prepare(`
     SELECT id, role, content, citations_json, mode, created_at
     FROM chat_messages
@@ -184,6 +200,30 @@ export function getInvestigationById(id: string): InvestigationRecord | null {
   }));
 
   return parsed;
+}
+
+/**
+ * Updates investigation workflow status (open / investigating / resolved).
+ */
+export function updateInvestigationStatus(
+  id: string,
+  status: InvestigationStatus
+): InvestigationRecord | null {
+  const existing = getInvestigationById(id);
+  if (!existing) return null;
+
+  const updated: InvestigationRecord = { ...existing, status };
+  const db = getDb();
+  const stmt = db.prepare(
+    `UPDATE investigations SET status = ?, payload_json = ? WHERE id = ?`
+  );
+  const compact: InvestigationRecord = {
+    ...updated,
+    logEntries: updated.logEntries.slice(0, 3000),
+    chatMessages: [],
+  };
+  stmt.run(status, JSON.stringify(compact), id);
+  return updated;
 }
 
 /**

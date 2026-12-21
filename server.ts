@@ -4,7 +4,13 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
-import type { ChatMessage, InvestigationRecord } from './src/types/logsense.js';
+import type {
+  AnalysisProgressEvent,
+  AnalysisStageId,
+  ChatMessage,
+  InvestigationRecord,
+  InvestigationStatus,
+} from './src/types/logsense.js';
 import { answerLogQuestion, generateRootCauseAnalysis } from './server/modules/aiAnalyzer.js';
 import {
   deleteInvestigation,
@@ -13,6 +19,7 @@ import {
   saveChatMessage,
   saveInvestigation,
   updateInvestigationReport,
+  updateInvestigationStatus,
 } from './server/modules/database.js';
 import { analyzeLogMetrics } from './server/modules/errorDetector.js';
 import { parseLogContent } from './server/modules/logParser.js';
@@ -30,6 +37,7 @@ dotenv.config();
 const PORT = 3000;
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB
 const ALLOWED_EXTENSIONS = new Set(['.log', '.txt', '.csv']);
+const VALID_STATUSES = new Set<InvestigationStatus>(['open', 'investigating', 'resolved']);
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -52,43 +60,80 @@ function validateLogBuffer(buffer: Buffer, originalName: string): string {
   if (buffer.byteLength === 0) {
     throw new Error('The uploaded file is empty.');
   }
-  // Reject binary files containing NUL bytes
   const sampleSlice = buffer.subarray(0, Math.min(buffer.byteLength, 8192));
   if (sampleSlice.includes(0)) {
-    throw new Error('Binary files are not supported. Please upload plain-text .log, .txt, or .csv logs.');
+    throw new Error(
+      'Binary files are not supported. Please upload plain-text .log, .txt, or .csv logs.'
+    );
   }
   return buffer.toString('utf8');
 }
+
+type ProgressCallback = (
+  stage: AnalysisStageId,
+  label: string,
+  detail: string,
+  percent: number
+) => void;
 
 async function runFullAnalysisPipeline(params: {
   rawContent: string;
   fileName: string;
   fileSizeBytes: number;
   forceLocalMode?: boolean;
+  onProgress?: ProgressCallback;
 }): Promise<InvestigationRecord> {
-  const { rawContent, fileName, fileSizeBytes, forceLocalMode } = params;
+  const { rawContent, fileName, fileSizeBytes, forceLocalMode, onProgress } = params;
 
-  // Step 1: Scrub common secrets & tokens before parsing, storing, or AI inspection
+  onProgress?.(
+    'reading',
+    'Reading log entries',
+    `Validating ${fileName} and scrubbing sensitive tokens`,
+    12
+  );
   const rawLines = rawContent.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
   const { cleaned, summary: redaction } = redactLines(rawLines);
   const sanitizedContent = cleaned.join('\n');
 
-  // Step 2: Parse & normalize log entries
+  onProgress?.(
+    'parsing',
+    'Extracting timestamps and severity',
+    `Normalizing ${rawLines.length.toLocaleString()} raw line(s)`,
+    28
+  );
   const parsed = parseLogContent(sanitizedContent, fileName);
 
-  // Step 3: Compute severity metrics & time-series trends
   const { summary, timeSeries } = analyzeLogMetrics(
     parsed.entries,
     parsed.totalRawLines,
     parsed.malformedLineCount
   );
 
-  // Step 4: Pattern clustering (TF-IDF + cosine), Z-score anomalies & correlation chains
+  onProgress?.(
+    'patterns',
+    'Detecting recurring patterns',
+    `Clustering ${summary.severityCounts.ERROR + summary.severityCounts.CRITICAL + summary.severityCounts.FATAL} failure events`,
+    46
+  );
   const errorClusters = clusterErrorPatterns(parsed.entries);
   const anomalies = detectFrequencyAnomalies(timeSeries, parsed.entries);
+
+  onProgress?.(
+    'correlating',
+    'Correlating related events',
+    `Tracing precursor signals across ${summary.services.length} service(s)`,
+    62
+  );
   const correlationChains = buildCorrelationChains(parsed.entries);
 
-  // Step 5: Root cause analysis (Gemini Interactions API or Local Rule-Based Mode)
+  onProgress?.(
+    'root-cause',
+    'Identifying probable root causes',
+    forceLocalMode || !isGeminiConfigured()
+      ? 'Running deterministic local rule engine'
+      : 'Analyzing structured evidence with Gemini AI',
+    78
+  );
   const rootCauseReport = await generateRootCauseAnalysis(
     fileName,
     parsed.entries,
@@ -99,11 +144,25 @@ async function runFullAnalysisPipeline(params: {
     { forceLocalMode }
   );
 
+  onProgress?.(
+    'recommendations',
+    'Generating recommendations',
+    'Finalizing remediation guidance and saving investigation',
+    94
+  );
+
+  const hasFailures =
+    summary.severityCounts.ERROR +
+      summary.severityCounts.CRITICAL +
+      summary.severityCounts.FATAL >
+    0;
+
   const record: InvestigationRecord = {
     id: crypto.randomUUID(),
     fileName,
     fileFormat: parsed.detectedFormat,
     fileSizeBytes,
+    status: hasFailures ? 'investigating' : 'resolved',
     createdAt: new Date().toISOString(),
     summary,
     timeSeries,
@@ -116,7 +175,6 @@ async function runFullAnalysisPipeline(params: {
     chatMessages: [],
   };
 
-  // Step 6: Persist investigation in SQLite
   saveInvestigation(record);
 
   return record;
@@ -130,27 +188,68 @@ function formatApiError(err: unknown): { status: number; message: string } {
   if (/PERMISSION_DENIED|403/i.test(msg)) {
     return {
       status: 403,
-      message: 'Gemini API rejected the request (403). Please verify your GEMINI_API_KEY in Settings > Secrets.',
+      message:
+        'Gemini API rejected the request (403). Please verify your GEMINI_API_KEY in Settings > Secrets.',
     };
   }
   if (/API_KEY_INVALID|401/i.test(msg)) {
     return {
       status: 401,
-      message: 'Gemini API key is invalid. Please check your GEMINI_API_KEY in Settings > Secrets.',
+      message:
+        'Gemini API key is invalid. Please check your GEMINI_API_KEY in Settings > Secrets.',
     };
   }
   if (/RESOURCE_EXHAUSTED|429/i.test(msg)) {
     return {
       status: 429,
-      message: 'Gemini API rate limit reached (429). Retry shortly or run Local Rule-Based Analysis Mode.',
+      message:
+        'Gemini API rate limit reached (429). Retry shortly or run Local Rule-Based Analysis Mode.',
     };
   }
-  if (
-    /empty|unsupported|binary|no parseable|whitespace|csv file contains/i.test(msg)
-  ) {
+  if (/empty|unsupported|binary|no parseable|whitespace|csv file contains/i.test(msg)) {
     return { status: 400, message: msg };
   }
   return { status: 500, message: msg };
+}
+
+function wantsNdjsonStream(req: Request): boolean {
+  return (
+    req.query.stream === 'true' ||
+    req.headers.accept?.includes('application/x-ndjson') === true
+  );
+}
+
+async function handleStreamableAnalysis(
+  req: Request,
+  res: Response,
+  run: (onProgress?: ProgressCallback) => Promise<InvestigationRecord>
+) {
+  if (!wantsNdjsonStream(req)) {
+    const record = await run();
+    res.status(201).json({ investigation: record });
+    return;
+  }
+
+  res.status(200);
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+
+  const sendEvent = (evt: AnalysisProgressEvent) => {
+    res.write(`${JSON.stringify(evt)}\n`);
+  };
+
+  try {
+    const record = await run((stage, label, detail, percent) => {
+      sendEvent({ type: 'progress', stage, label, detail, percent });
+    });
+    sendEvent({ type: 'complete', percent: 100, investigation: record });
+    res.end();
+  } catch (err) {
+    const formatted = formatApiError(err);
+    sendEvent({ type: 'error', error: formatted.message });
+    res.end();
+  }
 }
 
 async function startServer() {
@@ -180,13 +279,18 @@ async function startServer() {
         }
         const rawContent = validateLogBuffer(req.file.buffer, req.file.originalname);
         const forceLocalMode = req.body?.mode === 'local';
-        const record = await runFullAnalysisPipeline({
-          rawContent,
-          fileName: path.basename(req.file.originalname),
-          fileSizeBytes: req.file.size,
-          forceLocalMode,
-        });
-        res.status(201).json({ investigation: record });
+        const fileName = path.basename(req.file.originalname);
+        const fileSizeBytes = req.file.size;
+
+        await handleStreamableAnalysis(req, res, (onProgress) =>
+          runFullAnalysisPipeline({
+            rawContent,
+            fileName,
+            fileSizeBytes,
+            forceLocalMode,
+            onProgress,
+          })
+        );
       } catch (err) {
         const formatted = formatApiError(err);
         res.status(formatted.status).json({ error: formatted.message });
@@ -217,13 +321,15 @@ async function startServer() {
       const ext = path.extname(rawName).toLowerCase();
       const safeName = ALLOWED_EXTENSIONS.has(ext) ? rawName : `${rawName}.log`;
 
-      const record = await runFullAnalysisPipeline({
-        rawContent: content,
-        fileName: safeName,
-        fileSizeBytes: buf.byteLength,
-        forceLocalMode,
-      });
-      res.status(201).json({ investigation: record });
+      await handleStreamableAnalysis(req, res, (onProgress) =>
+        runFullAnalysisPipeline({
+          rawContent: content,
+          fileName: safeName,
+          fileSizeBytes: buf.byteLength,
+          forceLocalMode,
+          onProgress,
+        })
+      );
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
@@ -238,13 +344,16 @@ async function startServer() {
         return;
       }
       const forceLocalMode = req.body?.mode === 'local';
-      const record = await runFullAnalysisPipeline({
-        rawContent: sample.content,
-        fileName: sample.meta.fileName,
-        fileSizeBytes: sample.sizeBytes,
-        forceLocalMode,
-      });
-      res.status(201).json({ investigation: record });
+
+      await handleStreamableAnalysis(req, res, (onProgress) =>
+        runFullAnalysisPipeline({
+          rawContent: sample.content,
+          fileName: sample.meta.fileName,
+          fileSizeBytes: sample.sizeBytes,
+          forceLocalMode,
+          onProgress,
+        })
+      );
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
@@ -269,6 +378,25 @@ async function startServer() {
         return;
       }
       res.json({ investigation: record });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.patch('/api/investigations/:id/status', (req: Request, res: Response) => {
+    try {
+      const status = req.body?.status as InvestigationStatus;
+      if (!VALID_STATUSES.has(status)) {
+        res.status(400).json({ error: 'Invalid status. Expected open, investigating, or resolved.' });
+        return;
+      }
+      const updated = updateInvestigationStatus(String(req.params.id), status);
+      if (!updated) {
+        res.status(404).json({ error: 'Investigation not found.' });
+        return;
+      }
+      res.json({ investigation: updated });
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
@@ -400,7 +528,6 @@ async function startServer() {
     }
   });
 
-  // Multer & Express error middleware
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const formatted = formatApiError(err);
     res.status(formatted.status).json({ error: formatted.message });
@@ -421,7 +548,6 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  // Ensure data directory exists on startup
   const dataDir = path.resolve(process.cwd(), 'data');
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
