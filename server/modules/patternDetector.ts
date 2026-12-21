@@ -1,5 +1,8 @@
 import type {
   AnomalySpike,
+  CausalityEdge,
+  CausalityGraph,
+  CausalityNode,
   CorrelationChain,
   ErrorCluster,
   LogLevel,
@@ -340,3 +343,165 @@ export function buildCorrelationChains(entries: ParsedLogEntry[]): CorrelationCh
 
   return chains;
 }
+
+/**
+ * Builds an explainable Incident Causality Map connecting chronological phases
+ * (precursor warnings, recurring errors, critical failures, and recoveries).
+ * Distinguishes directly observed correlations (shared traceId or same-service
+ * tight sequence) from inferred cross-service propagation dependencies.
+ */
+export function buildCausalityGraph(
+  entries: ParsedLogEntry[],
+  clusters: ErrorCluster[],
+  chains: CorrelationChain[]
+): CausalityGraph {
+  const disclaimer =
+    'Chronological correlation and inferred edges highlight plausible failure propagation and do not prove causation without code or infrastructure verification.';
+
+  const significant = entries.filter(
+    (e) =>
+      e.level === 'WARNING' ||
+      e.level === 'ERROR' ||
+      e.level === 'CRITICAL' ||
+      e.level === 'FATAL'
+  );
+
+  if (significant.length === 0) {
+    const first = entries[0];
+    return {
+      nodes: first
+        ? [
+            {
+              id: 'node-1',
+              title: 'Healthy Log Stream',
+              service: first.service,
+              level: first.level,
+              timestamp: first.timestamp,
+              lineNumbers: [first.lineNumber],
+              occurrenceCount: entries.length,
+              kind: 'observed',
+              evidenceExcerpt: first.message.slice(0, 180),
+            },
+          ]
+        : [],
+      edges: [],
+      disclaimer,
+    };
+  }
+
+  // Group consecutive/similar events into up to 7 chronological causality milestones
+  const clusterLookup = new Map<string, ErrorCluster>();
+  for (const c of clusters) {
+    clusterLookup.set(c.template, c);
+  }
+
+  const nodes: CausalityNode[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const entry of significant) {
+    const groupKey = `${entry.level}:${entry.service}:${entry.normalizedMessage}`;
+    const existingIdx = nodes.findIndex(
+      (n) =>
+        n.level === entry.level &&
+        n.service === entry.service &&
+        clusterLookup.get(entry.normalizedMessage)?.id ===
+          clusterLookup.get(
+            entries.find((e) => e.lineNumber === n.lineNumbers[0])?.normalizedMessage ?? ''
+          )?.id
+    );
+
+    if (seenKeys.has(groupKey) && existingIdx >= 0) {
+      const target = nodes[existingIdx];
+      target.occurrenceCount += 1;
+      if (target.lineNumbers.length < 8 && !target.lineNumbers.includes(entry.lineNumber)) {
+        target.lineNumbers.push(entry.lineNumber);
+      }
+      continue;
+    }
+
+    if (nodes.length >= 7) {
+      // Always keep the first CRITICAL/FATAL anchor if we haven't captured one yet
+      const isSevere = entry.level === 'CRITICAL' || entry.level === 'FATAL';
+      const hasSevere = nodes.some((n) => n.level === 'CRITICAL' || n.level === 'FATAL');
+      if (!isSevere || hasSevere) continue;
+      nodes.pop();
+    }
+
+    seenKeys.add(groupKey);
+    const shortTitle = entry.message
+      .replace(/\b(?:trace_id|request_id)=\S+/gi, '')
+      .trim()
+      .slice(0, 62);
+
+    nodes.push({
+      id: `node-${nodes.length + 1}`,
+      title: shortTitle.length < entry.message.length ? `${shortTitle}...` : shortTitle,
+      service: entry.service,
+      level: entry.level,
+      timestamp: entry.timestamp,
+      lineNumbers: [entry.lineNumber],
+      occurrenceCount: 1,
+      kind: 'observed',
+      evidenceExcerpt: entry.message.slice(0, 220),
+    });
+  }
+
+  // Sort nodes chronologically by first observed line number
+  nodes.sort((a, b) => (a.lineNumbers[0] ?? 0) - (b.lineNumbers[0] ?? 0));
+
+  const edges: CausalityEdge[] = [];
+  const entryByLine = new Map(entries.map((e) => [e.lineNumber, e]));
+
+  for (let i = 0; i < nodes.length - 1; i++) {
+    const src = nodes[i];
+    const dst = nodes[i + 1];
+    const srcEntry = entryByLine.get(src.lineNumbers[0]);
+    const dstEntry = entryByLine.get(dst.lineNumbers[0]);
+
+    let deltaSeconds: number | null = null;
+    if (srcEntry?.timestampMs != null && dstEntry?.timestampMs != null) {
+      deltaSeconds = Number(((dstEntry.timestampMs - srcEntry.timestampMs) / 1000).toFixed(2));
+    }
+
+    const sharesTrace = Boolean(
+      srcEntry?.traceId && dstEntry?.traceId && srcEntry.traceId === dstEntry.traceId
+    );
+    const sameServiceTight =
+      src.service === dst.service && (deltaSeconds === null || deltaSeconds <= 45);
+    const linkedInChain = chains.some(
+      (ch) =>
+        ch.failureLine === dst.lineNumbers[0] &&
+        ch.precedingEvents.some((p) => src.lineNumbers.includes(p.lineNumber))
+    );
+
+    const isObserved = sharesTrace || sameServiceTight || linkedInChain;
+    edges.push({
+      id: `edge-${i + 1}`,
+      sourceId: src.id,
+      targetId: dst.id,
+      relationshipType: isObserved ? 'observed' : 'inferred',
+      label: isObserved
+        ? sharesTrace
+          ? 'Shared trace'
+          : deltaSeconds !== null
+            ? `+${deltaSeconds}s observed`
+            : 'Observed sequence'
+        : deltaSeconds !== null
+          ? `+${deltaSeconds}s inferred`
+          : 'Inferred dependency',
+      deltaSeconds,
+      rationale: sharesTrace
+        ? `Both events share trace_id=${srcEntry?.traceId} across ${src.service} and ${dst.service}.`
+        : sameServiceTight
+          ? `Occurred sequentially inside ${src.service}${deltaSeconds !== null ? ` within ${deltaSeconds}s` : ''}.`
+          : `Chronologically preceded ${dst.service} failure${deltaSeconds !== null ? ` by ${deltaSeconds}s` : ''}; verify cross-service dependency.`,
+    });
+  }
+
+  return {
+    nodes,
+    edges,
+    disclaimer,
+  };
+}
+

@@ -24,6 +24,7 @@ import {
 import { analyzeLogMetrics } from './server/modules/errorDetector.ts';
 import { parseLogContent } from './server/modules/logParser.ts';
 import {
+  buildCausalityGraph,
   buildCorrelationChains,
   clusterErrorPatterns,
   detectFrequencyAnomalies,
@@ -125,6 +126,11 @@ async function runFullAnalysisPipeline(params: {
     62
   );
   const correlationChains = buildCorrelationChains(parsed.entries);
+  const causalityGraph = buildCausalityGraph(
+    parsed.entries,
+    errorClusters,
+    correlationChains
+  );
 
   onProgress?.(
     'root-cause',
@@ -169,6 +175,7 @@ async function runFullAnalysisPipeline(params: {
     errorClusters,
     anomalies,
     correlationChains,
+    causalityGraph,
     redaction,
     rootCauseReport,
     logEntries: parsed.entries,
@@ -376,6 +383,13 @@ async function startServer() {
       if (!record) {
         res.status(404).json({ error: 'Investigation not found.' });
         return;
+      }
+      if (!record.causalityGraph) {
+        record.causalityGraph = buildCausalityGraph(
+          record.logEntries,
+          record.errorClusters,
+          record.correlationChains
+        );
       }
       res.json({ investigation: record });
     } catch (err) {

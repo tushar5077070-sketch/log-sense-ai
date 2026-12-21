@@ -61,24 +61,33 @@ export function AnalysisProgressPanel({ progress }: AnalysisProgressPanelProps) 
   const completedSet = new Set(progress.completedStages);
 
   return (
-    <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-6 space-y-6">
+    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-6 space-y-6 shadow-xs dark:shadow-none">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1">
-          <p className="text-xs font-medium text-blue-400">Active Log Investigation Pipeline</p>
-          <h3 className="text-base font-semibold text-white">
-            Analyzing <span className="font-mono text-slate-200">{progress.sourceName}</span>
+          <p className="text-xs font-medium text-blue-600 dark:text-blue-400">
+            Active Log Investigation Pipeline
+          </p>
+          <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+            Analyzing{' '}
+            <span className="font-mono text-slate-700 dark:text-slate-200">
+              {progress.sourceName}
+            </span>
           </h3>
-          <p className="text-xs text-slate-400">{progress.detail}</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">{progress.detail}</p>
         </div>
 
         <div className="text-right font-mono tabular-nums">
-          <p className="text-xl font-semibold text-white">{progress.percent}%</p>
-          <p className="text-[11px] text-slate-400">{elapsedSec}s elapsed</p>
+          <p className="text-xl font-semibold text-slate-900 dark:text-white">
+            {progress.percent}%
+          </p>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            {elapsedSec}s elapsed
+          </p>
         </div>
       </div>
 
       {/* Progress Bar */}
-      <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800/90">
+      <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800/90">
         <div
           className="h-full rounded-full bg-gradient-to-r from-blue-500 to-purple-500 transition-[width] duration-300"
           style={{ width: `${Math.max(6, progress.percent)}%` }}
@@ -96,19 +105,19 @@ export function AnalysisProgressPanel({ progress }: AnalysisProgressPanelProps) 
               key={stage.id}
               className={`flex items-start gap-3 rounded-lg border p-3.5 transition-colors ${
                 isCompleted
-                  ? 'border-emerald-500/30 bg-emerald-500/5'
+                  ? 'border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/5'
                   : isActive
-                    ? 'border-blue-500/40 bg-blue-500/10'
-                    : 'border-slate-800/80 bg-[#0b111d] opacity-60'
+                    ? 'border-blue-500/40 bg-blue-50 dark:bg-blue-500/10'
+                    : 'border-slate-200 dark:border-slate-800/80 bg-slate-50 dark:bg-[#0b111d] opacity-65'
               }`}
             >
               <div
                 className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] ${
                   isCompleted
-                    ? 'bg-emerald-500/20 text-emerald-400'
+                    ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-400'
                     : isActive
-                      ? 'bg-blue-500/20 text-blue-400'
-                      : 'bg-slate-800 text-slate-500'
+                      ? 'bg-blue-500/20 text-blue-700 dark:text-blue-400'
+                      : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
                 }`}
               >
                 {isCompleted ? (
@@ -121,8 +130,10 @@ export function AnalysisProgressPanel({ progress }: AnalysisProgressPanelProps) 
               </div>
 
               <div className="min-w-0">
-                <p className="text-xs font-semibold text-slate-100">{stage.label}</p>
-                <p className="mt-0.5 text-[11px] leading-snug text-slate-400">
+                <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  {stage.label}
+                </p>
+                <p className="mt-0.5 text-[11px] leading-snug text-slate-600 dark:text-slate-400">
                   {isActive ? progress.detail : stage.fallbackDetail}
                 </p>
               </div>

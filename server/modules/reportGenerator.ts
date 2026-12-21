@@ -210,6 +210,33 @@ export function buildInvestigationPdfBuffer(
       doc.moveDown(0.4);
     });
 
+    // 7. Incident Causality Sequence & Conclusion
+    if (record.causalityGraph && record.causalityGraph.nodes.length > 0) {
+      addSectionHeading('7. Incident Causality Sequence');
+      record.causalityGraph.nodes.forEach((node, idx) => {
+        doc
+          .font('Helvetica-Bold')
+          .text(
+            `${idx + 1}. [${node.level}] ${node.service} (Lines: ${node.lineNumbers.join(', ')})`
+          );
+        doc.font('Helvetica').text(`   ${node.evidenceExcerpt}`);
+      });
+      doc.moveDown(0.3);
+      doc
+        .font('Helvetica-Oblique')
+        .fontSize(9)
+        .fillColor('#475569')
+        .text(record.causalityGraph.disclaimer);
+      doc.font('Helvetica').fontSize(10).fillColor('#1E293B');
+    }
+
+    addSectionHeading('8. Investigation Conclusion');
+    doc.text(
+      `Status: ${record.status.toUpperCase()} | Confidence: ${report.confidence.level} (${report.confidence.score}%)`
+    );
+    doc.moveDown(0.25);
+    doc.text(report.probableRootCause);
+
     doc.end();
   });
 }

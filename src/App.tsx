@@ -9,10 +9,12 @@ import {
   LayoutDashboard,
   Menu,
   MessageSquareCode,
+  Moon,
   PanelLeftClose,
   PanelLeftOpen,
   PlusCircle,
   Settings,
+  Sun,
   X,
 } from 'lucide-react';
 import type {
@@ -21,6 +23,7 @@ import type {
   InvestigationListItem,
   InvestigationRecord,
   InvestigationStatus,
+  LogLevel,
   SampleLogMeta,
   WorkspaceSettings,
 } from './types/logsense';
@@ -64,6 +67,7 @@ const DEFAULT_SETTINGS: WorkspaceSettings = {
   explorerPageSize: 50,
   timestampFormat: 'utc',
   showNormalizedTemplates: true,
+  theme: 'dark',
 };
 
 function loadSavedSettings(): WorkspaceSettings {
@@ -88,8 +92,13 @@ export default function App() {
   const [activeInvestigation, setActiveInvestigation] =
     useState<InvestigationRecord | null>(null);
   const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
+  const [explorerLevelFilter, setExplorerLevelFilter] = useState<'ALL' | LogLevel>('ALL');
 
   const [settings, setSettings] = useState<WorkspaceSettings>(loadSavedSettings);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', settings.theme === 'dark');
+  }, [settings.theme]);
 
   const [analyzing, setAnalyzing] = useState(false);
   const [progress, setProgress] = useState<PipelineProgressState | null>(null);
@@ -273,6 +282,7 @@ export default function App() {
       const record = await consumeAnalysisStream(res, sourceName);
       setActiveInvestigation(record);
       setHighlightedLine(null);
+      setExplorerLevelFilter('ALL');
       setChatError(null);
       setActiveNav('root-cause');
       await refreshHistory();
@@ -396,6 +406,7 @@ export default function App() {
       }
       setActiveInvestigation(data.investigation);
       setHighlightedLine(null);
+      setExplorerLevelFilter('ALL');
       setChatError(null);
       setActiveNav('root-cause');
       pushToast('info', 'Investigation loaded', data.investigation.fileName);
@@ -448,29 +459,36 @@ export default function App() {
   };
 
   const handleInspectLine = (lineNumber: number) => {
+    setExplorerLevelFilter('ALL');
     setHighlightedLine(lineNumber);
     setActiveNav('explorer');
   };
 
+  const handleOpenExplorerWithLevel = (level: 'ALL' | LogLevel) => {
+    setHighlightedLine(null);
+    setExplorerLevelFilter(level);
+    setActiveNav('explorer');
+  };
+
   return (
-    <div className="min-h-screen bg-[#090d16] text-slate-100 flex">
+    <div className="min-h-screen bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 flex">
       {/* Persistent Collapsible Desktop Sidebar */}
       <aside
-        className={`hidden lg:flex shrink-0 flex-col border-r border-slate-800/90 bg-[#0b101b] transition-[width] duration-200 ${
+        className={`hidden lg:flex shrink-0 flex-col border-r border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0b101b] transition-[width] duration-200 ${
           sidebarCollapsed ? 'w-[68px]' : 'w-64'
         }`}
       >
-        <div className="flex items-center justify-between border-b border-slate-800/90 px-4 py-4">
+        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800/90 px-4 py-4">
           <div className="flex items-center gap-2.5 overflow-hidden">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-blue-600 to-purple-600 text-white shadow-sm">
               <Activity className="h-4 w-4" />
             </div>
             {!sidebarCollapsed && (
               <div className="min-w-0">
-                <span className="block font-display text-sm font-bold tracking-tight text-white whitespace-nowrap">
+                <span className="block font-display text-sm font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
                   LogSense AI
                 </span>
-                <span className="block text-[11px] text-slate-400 whitespace-nowrap">
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
                   Observability &amp; RCA
                 </span>
               </div>
@@ -481,7 +499,7 @@ export default function App() {
             onClick={() => setSidebarCollapsed((c) => !c)}
             aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
             title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-white shrink-0"
+            className="rounded-md p-1 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white shrink-0"
           >
             {sidebarCollapsed ? (
               <PanelLeftOpen className="h-4 w-4" />
@@ -505,8 +523,8 @@ export default function App() {
                   sidebarCollapsed ? 'justify-center px-2' : ''
                 } ${
                   active
-                    ? 'bg-blue-600/15 text-blue-400 border border-blue-500/30'
-                    : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-100 border border-transparent'
+                    ? 'bg-blue-50 dark:bg-blue-600/15 text-blue-700 dark:text-blue-400 border border-blue-200 dark:border-blue-500/30'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/50 hover:text-slate-900 dark:hover:text-slate-100 border border-transparent'
                 }`}
               >
                 <Icon className="h-4 w-4 shrink-0" />
@@ -516,29 +534,29 @@ export default function App() {
           })}
         </nav>
 
-        {/* Active Investigation Context Card */}
-        {!sidebarCollapsed && (
-          <div className="border-t border-slate-800/90 p-4 space-y-2">
-            {activeInvestigation ? (
-              <div className="rounded-lg border border-slate-800 bg-[#0f1624] p-3 space-y-1">
+        {/* Active Investigation Context & Theme Switcher */}
+        <div className="border-t border-slate-200 dark:border-slate-800/90 p-3.5 space-y-3">
+          {!sidebarCollapsed &&
+            (activeInvestigation ? (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0f1624] p-3 space-y-1">
                 <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-slate-400">Active Case</span>
+                  <span className="text-slate-500 dark:text-slate-400">Active Case</span>
                   <span
                     className={`font-medium capitalize ${
                       activeInvestigation.status === 'resolved'
-                        ? 'text-emerald-400'
+                        ? 'text-emerald-600 dark:text-emerald-400'
                         : activeInvestigation.status === 'investigating'
-                          ? 'text-blue-400'
-                          : 'text-amber-400'
+                          ? 'text-blue-600 dark:text-blue-400'
+                          : 'text-amber-600 dark:text-amber-400'
                     }`}
                   >
                     {activeInvestigation.status}
                   </span>
                 </div>
-                <p className="truncate font-mono text-xs text-slate-200">
+                <p className="truncate font-mono text-xs text-slate-900 dark:text-slate-200">
                   {activeInvestigation.fileName}
                 </p>
-                <p className="font-mono text-[11px] tabular-nums text-slate-400">
+                <p className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
                   {activeInvestigation.summary.severityCounts.ERROR} err ·{' '}
                   {activeInvestigation.summary.severityCounts.CRITICAL +
                     activeInvestigation.summary.severityCounts.FATAL}{' '}
@@ -546,29 +564,56 @@ export default function App() {
                 </p>
               </div>
             ) : (
-              <p className="text-[11px] text-slate-500">
+              <p className="text-[11px] text-slate-500 px-0.5">
                 No active investigation selected.
               </p>
+            ))}
+
+          <button
+            type="button"
+            onClick={() =>
+              updateSettings({
+                ...settings,
+                theme: settings.theme === 'dark' ? 'light' : 'dark',
+              })
+            }
+            aria-label="Toggle color theme"
+            title={
+              settings.theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'
+            }
+            className={`flex w-full items-center gap-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0f1624] px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700 hover:text-slate-900 dark:hover:text-white transition-colors ${
+              sidebarCollapsed ? 'justify-center px-2' : ''
+            }`}
+          >
+            {settings.theme === 'dark' ? (
+              <Sun className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            ) : (
+              <Moon className="h-3.5 w-3.5 shrink-0 text-blue-600" />
             )}
-          </div>
-        )}
+            {!sidebarCollapsed && (
+              <span>{settings.theme === 'dark' ? 'Light Theme' : 'Dark Theme'}</span>
+            )}
+          </button>
+        </div>
       </aside>
 
       {/* Mobile Drawer */}
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 flex lg:hidden">
           <div
-            className="fixed inset-0 bg-black/70"
+            className="fixed inset-0 bg-slate-900/50 dark:bg-black/70"
             onClick={() => setMobileMenuOpen(false)}
           />
-          <aside className="relative z-10 flex w-64 flex-col border-r border-slate-800 bg-[#0b101b]">
-            <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
-              <span className="font-display text-base font-bold text-white">LogSense AI</span>
+          <aside className="relative z-10 flex w-64 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0b101b]">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-5 py-4">
+              <span className="font-display text-base font-bold text-slate-900 dark:text-white">
+                LogSense AI
+              </span>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
                 aria-label="Close navigation menu"
-                className="text-slate-400 hover:text-white"
+                className="text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -587,8 +632,8 @@ export default function App() {
                     }}
                     className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${
                       active
-                        ? 'bg-blue-600/15 text-blue-400'
-                        : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-100'
+                        ? 'bg-blue-50 dark:bg-blue-600/15 text-blue-700 dark:text-blue-400'
+                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/50 hover:text-slate-900 dark:hover:text-slate-100'
                     }`}
                   >
                     <Icon className="h-4 w-4 shrink-0" />
@@ -597,6 +642,25 @@ export default function App() {
                 );
               })}
             </nav>
+            <div className="border-t border-slate-200 dark:border-slate-800 p-3">
+              <button
+                type="button"
+                onClick={() =>
+                  updateSettings({
+                    ...settings,
+                    theme: settings.theme === 'dark' ? 'light' : 'dark',
+                  })
+                }
+                className="flex w-full items-center gap-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0f1624] px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                {settings.theme === 'dark' ? (
+                  <Sun className="h-3.5 w-3.5 text-amber-400" />
+                ) : (
+                  <Moon className="h-3.5 w-3.5 text-blue-600" />
+                )}
+                <span>{settings.theme === 'dark' ? 'Light Theme' : 'Dark Theme'}</span>
+              </button>
+            </div>
           </aside>
         </div>
       )}
@@ -604,34 +668,34 @@ export default function App() {
       {/* Main Workspace */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top Header */}
-        <header className="sticky top-0 z-20 flex items-center justify-between gap-4 border-b border-slate-800/90 bg-[#090d16]/95 px-6 py-3.5 backdrop-blur-xs">
+        <header className="sticky top-0 z-20 flex items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800/90 bg-white/95 dark:bg-[#090d16]/95 px-6 py-3.5 backdrop-blur-xs">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open navigation menu"
-              className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white lg:hidden"
+              className="rounded-md p-1.5 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white lg:hidden"
             >
               <Menu className="h-5 w-5" />
             </button>
             <div className="flex items-center gap-2 text-sm min-w-0 truncate">
-              <span className="font-medium text-slate-300 whitespace-nowrap">
+              <span className="font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">
                 {NAV_ITEMS.find((n) => n.id === activeNav)?.label}
               </span>
               {activeInvestigation && (
                 <>
-                  <span className="text-slate-600">/</span>
-                  <span className="font-mono text-xs text-slate-200 truncate">
+                  <span className="text-slate-300 dark:text-slate-600">/</span>
+                  <span className="font-mono text-xs text-slate-900 dark:text-slate-200 truncate">
                     {activeInvestigation.fileName}
                   </span>
-                  <span className="text-slate-600 hidden sm:inline">·</span>
+                  <span className="text-slate-300 dark:text-slate-600 hidden sm:inline">·</span>
                   <span
                     className={`hidden sm:inline text-xs font-medium capitalize whitespace-nowrap ${
                       activeInvestigation.status === 'resolved'
-                        ? 'text-emerald-400'
+                        ? 'text-emerald-600 dark:text-emerald-400'
                         : activeInvestigation.status === 'investigating'
-                          ? 'text-blue-400'
-                          : 'text-amber-400'
+                          ? 'text-blue-600 dark:text-blue-400'
+                          : 'text-amber-600 dark:text-amber-400'
                     }`}
                   >
                     {activeInvestigation.status}
@@ -647,7 +711,7 @@ export default function App() {
                 href={`/api/investigations/${activeInvestigation.id}/report.pdf`}
                 download
                 onClick={() => pushToast('info', 'Generating PDF report...')}
-                className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0f1624] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-500 whitespace-nowrap shrink-0"
+                className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0f1624] px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-slate-400 dark:hover:border-slate-500 whitespace-nowrap shrink-0"
               >
                 <Download className="h-3.5 w-3.5" />
                 Export PDF
@@ -677,6 +741,7 @@ export default function App() {
               loading={analyzing}
               bootstrapping={bootstrapping}
               onNavigate={(tab) => setActiveNav(tab as NavSection)}
+              onOpenExplorerWithLevel={handleOpenExplorerWithLevel}
               onOpenInvestigation={handleOpenInvestigation}
               onRunSample={(id) => handleRunSample(id)}
               onInspectLine={handleInspectLine}
@@ -700,6 +765,7 @@ export default function App() {
             <LogExplorerView
               investigation={activeInvestigation}
               highlightedLine={highlightedLine}
+              initialLevelFilter={explorerLevelFilter}
               settings={settings}
               onClearHighlight={() => setHighlightedLine(null)}
               onNavigateUpload={() => setActiveNav('upload')}

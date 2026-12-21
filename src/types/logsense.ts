@@ -182,7 +182,36 @@ export interface AnalysisProgressEvent {
   error?: string;
 }
 
+export interface CausalityNode {
+  id: string;
+  title: string;
+  service: string;
+  level: LogLevel;
+  timestamp: string | null;
+  lineNumbers: number[];
+  occurrenceCount: number;
+  kind: 'observed' | 'inferred';
+  evidenceExcerpt: string;
+}
+
+export interface CausalityEdge {
+  id: string;
+  sourceId: string;
+  targetId: string;
+  relationshipType: 'observed' | 'inferred';
+  label: string;
+  deltaSeconds: number | null;
+  rationale: string;
+}
+
+export interface CausalityGraph {
+  nodes: CausalityNode[];
+  edges: CausalityEdge[];
+  disclaimer: string;
+}
+
 export interface WorkspaceSettings {
+  theme: 'dark' | 'light';
   defaultAnalysisMode: 'auto' | 'local';
   explorerPageSize: 25 | 50 | 100 | 250;
   timestampFormat: 'utc' | 'local';
@@ -201,6 +230,7 @@ export interface InvestigationRecord {
   errorClusters: ErrorCluster[];
   anomalies: AnomalySpike[];
   correlationChains: CorrelationChain[];
+  causalityGraph?: CausalityGraph;
   redaction: RedactionSummary;
   rootCauseReport: RootCauseReport;
   logEntries: ParsedLogEntry[];
