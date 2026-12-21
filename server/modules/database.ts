@@ -1,0 +1,225 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type {
+  ChatMessage,
+  InvestigationListItem,
+  InvestigationRecord,
+} from '../../src/types/logsense.js';
+
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DB_PATH = path.join(DATA_DIR, 'logsense.db');
+
+let dbInstance: DatabaseSync | null = null;
+
+function getDb(): DatabaseSync {
+  if (dbInstance) return dbInstance;
+
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+
+  const db = new DatabaseSync(DB_PATH);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA foreign_keys = ON;');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS investigations (
+      id TEXT PRIMARY KEY,
+      file_name TEXT NOT NULL,
+      file_format TEXT NOT NULL,
+      file_size_bytes INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      total_entries INTEGER NOT NULL,
+      error_count INTEGER NOT NULL,
+      critical_count INTEGER NOT NULL,
+      warning_count INTEGER NOT NULL,
+      analysis_mode TEXT NOT NULL,
+      probable_root_cause TEXT NOT NULL,
+      confidence_level TEXT NOT NULL,
+      payload_json TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS chat_messages (
+      id TEXT PRIMARY KEY,
+      investigation_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      citations_json TEXT NOT NULL,
+      mode TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_investigations_created
+      ON investigations(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_chat_investigation
+      ON chat_messages(investigation_id, created_at ASC);
+  `);
+
+  dbInstance = db;
+  return db;
+}
+
+/**
+ * Persists a completed investigation record into SQLite.
+ * Caps stored raw log entries at 3,000 lines in SQLite payload to keep history fast.
+ */
+export function saveInvestigation(record: InvestigationRecord): void {
+  const db = getDb();
+  const compactRecord: InvestigationRecord = {
+    ...record,
+    logEntries: record.logEntries.slice(0, 3000),
+    chatMessages: [],
+  };
+
+  const stmt = db.prepare(`
+    INSERT OR REPLACE INTO investigations (
+      id, file_name, file_format, file_size_bytes, created_at,
+      total_entries, error_count, critical_count, warning_count,
+      analysis_mode, probable_root_cause, confidence_level, payload_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const errorCount = record.summary.severityCounts.ERROR;
+  const criticalCount =
+    record.summary.severityCounts.CRITICAL + record.summary.severityCounts.FATAL;
+  const warningCount = record.summary.severityCounts.WARNING;
+
+  stmt.run(
+    record.id,
+    record.fileName,
+    record.fileFormat,
+    record.fileSizeBytes,
+    record.createdAt,
+    record.summary.totalEntries,
+    errorCount,
+    criticalCount,
+    warningCount,
+    record.rootCauseReport.mode,
+    record.rootCauseReport.probableRootCause,
+    record.rootCauseReport.confidence.level,
+    JSON.stringify(compactRecord)
+  );
+}
+
+/**
+ * Lists saved investigations sorted by newest first.
+ */
+export function listInvestigations(): InvestigationListItem[] {
+  const db = getDb();
+  const stmt = db.prepare(`
+    SELECT
+      id, file_name, file_format, file_size_bytes, created_at,
+      total_entries, error_count, critical_count, warning_count,
+      analysis_mode, probable_root_cause, confidence_level
+    FROM investigations
+    ORDER BY created_at DESC
+    LIMIT 100
+  `);
+
+  const rows = stmt.all() as Array<{
+    id: string;
+    file_name: string;
+    file_format: string;
+    file_size_bytes: number;
+    created_at: string;
+    total_entries: number;
+    error_count: number;
+    critical_count: number;
+    warning_count: number;
+    analysis_mode: 'gemini' | 'local-heuristic';
+    probable_root_cause: string;
+    confidence_level: 'High' | 'Medium' | 'Low';
+  }>;
+
+  return rows.map((r) => ({
+    id: r.id,
+    fileName: r.file_name,
+    fileFormat: r.file_format,
+    fileSizeBytes: r.file_size_bytes,
+    createdAt: r.created_at,
+    totalEntries: r.total_entries,
+    errorCount: r.error_count,
+    criticalCount: r.critical_count,
+    warningCount: r.warning_count,
+    analysisMode: r.analysis_mode,
+    probableRootCause: r.probable_root_cause,
+    confidenceLevel: r.confidence_level,
+  }));
+}
+
+/**
+ * Retrieves a complete investigation record and its Q&A chat history by ID.
+ */
+export function getInvestigationById(id: string): InvestigationRecord | null {
+  const db = getDb();
+  const stmt = db.prepare(`SELECT payload_json FROM investigations WHERE id = ?`);
+  const row = stmt.get(id) as { payload_json: string } | undefined;
+  if (!row) return null;
+
+  const parsed = JSON.parse(row.payload_json) as InvestigationRecord;
+  const chatStmt = db.prepare(`
+    SELECT id, role, content, citations_json, mode, created_at
+    FROM chat_messages
+    WHERE investigation_id = ?
+    ORDER BY created_at ASC
+  `);
+  const chatRows = chatStmt.all(id) as Array<{
+    id: string;
+    role: 'user' | 'assistant';
+    content: string;
+    citations_json: string;
+    mode: 'gemini' | 'local-heuristic' | null;
+    created_at: string;
+  }>;
+
+  parsed.chatMessages = chatRows.map((c) => ({
+    id: c.id,
+    role: c.role,
+    content: c.content,
+    citations: JSON.parse(c.citations_json) as number[],
+    mode: c.mode ?? undefined,
+    createdAt: c.created_at,
+  }));
+
+  return parsed;
+}
+
+/**
+ * Appends a chat message for an existing investigation.
+ */
+export function saveChatMessage(investigationId: string, msg: ChatMessage): void {
+  const db = getDb();
+  const stmt = db.prepare(`
+    INSERT INTO chat_messages (
+      id, investigation_id, role, content, citations_json, mode, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
+  stmt.run(
+    msg.id,
+    investigationId,
+    msg.role,
+    msg.content,
+    JSON.stringify(msg.citations ?? []),
+    msg.mode ?? null,
+    msg.createdAt
+  );
+}
+
+/**
+ * Updates the root cause report on an existing investigation (e.g. re-run with Gemini or Local mode).
+ */
+export function updateInvestigationReport(record: InvestigationRecord): void {
+  saveInvestigation(record);
+}
+
+/**
+ * Deletes an investigation by ID.
+ */
+export function deleteInvestigation(id: string): boolean {
+  const db = getDb();
+  const stmt = db.prepare(`DELETE FROM investigations WHERE id = ?`);
+  const res = stmt.run(id);
+  return Number(res.changes ?? 0) > 0;
+}

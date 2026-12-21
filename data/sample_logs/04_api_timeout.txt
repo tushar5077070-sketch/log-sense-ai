@@ -1,0 +1,15 @@
+[INFO] [2026-12-21 10:15:01.102] [payment-proxy] Initialized HTTP client timeout=4000ms max_retries=3
+[INFO] [2026-12-21 10:15:14.220] [payment-proxy] Charge succeeded provider=stripe_gateway duration=182ms trace_id=tr-pay-401
+[WARNING] [2026-12-21 10:15:42.815] [payment-proxy] Upstream response latency degraded provider=stripe_gateway duration=2890ms trace_id=tr-pay-418
+[WARNING] [2026-12-21 10:15:48.104] [payment-proxy] Upstream response latency degraded provider=stripe_gateway duration=3610ms trace_id=tr-pay-421
+[ERROR] [2026-12-21 10:15:52.900] [payment-proxy] Upstream request timed out after 4000ms host=api.payments-vendor.example trace_id=tr-pay-421
+[INFO] [2026-12-21 10:15:53.110] [payment-proxy] Retrying failed payment request attempt=1/3 trace_id=tr-pay-421
+[ERROR] [2026-12-21 10:15:57.118] [payment-proxy] Upstream request timed out after 4000ms host=api.payments-vendor.example trace_id=tr-pay-421
+[ERROR] [2026-12-21 10:15:58.402] [payment-proxy] Upstream request timed out after 4000ms host=api.payments-vendor.example trace_id=tr-pay-425
+[WARNING] [2026-12-21 10:16:01.770] [api-gateway] Worker thread queue depth rising queued_requests=64 active_workers=32/32
+[ERROR] [2026-12-21 10:16:04.219] [api-gateway] 504 Gateway Timeout waiting for payment-proxy trace_id=tr-pay-425
+[ERROR] [2026-12-21 10:16:06.512] [api-gateway] 504 Gateway Timeout waiting for payment-proxy trace_id=tr-pay-429
+[ERROR] [2026-12-21 10:16:08.990] [payment-proxy] Upstream request timed out after 4000ms host=api.payments-vendor.example trace_id=tr-pay-433
+[CRITICAL] [2026-12-21 10:16:12.300] [api-gateway] Thread pool saturation reached 100%; non-payment routes also returning 504 Gateway Timeout
+[CRITICAL] [2026-12-21 10:16:16.440] [checkout-service] Order finalization stalled due to upstream deadline exceeded
+[INFO] [2026-12-21 10:16:45.012] [payment-proxy] Fallback circuit breaker engaged; failing fast for payments-vendor

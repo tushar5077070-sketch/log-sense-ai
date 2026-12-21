@@ -1,0 +1,215 @@
+import PDFDocument from 'pdfkit';
+import type { InvestigationRecord } from '../../src/types/logsense.js';
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+/**
+ * Streams a structured multi-section PDF investigation report using PDFKit.
+ */
+export function buildInvestigationPdfBuffer(
+  record: InvestigationRecord
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({
+      size: 'A4',
+      margin: 48,
+      info: {
+        Title: `LogSense AI Investigation Report - ${record.fileName}`,
+        Author: 'LogSense AI',
+        Subject: 'Application Log Analysis & Root Cause Report',
+      },
+    });
+
+    const chunks: Buffer[] = [];
+    doc.on('data', (chunk: Buffer) => chunks.push(chunk));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
+
+    const report = record.rootCauseReport;
+    const summary = record.summary;
+
+    const addSectionHeading = (title: string) => {
+      doc.moveDown(0.8);
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(13)
+        .fillColor('#1E3A8A')
+        .text(title);
+      doc
+        .moveTo(doc.page.margins.left, doc.y + 2)
+        .lineTo(doc.page.width - doc.page.margins.right, doc.y + 2)
+        .strokeColor('#CBD5E1')
+        .lineWidth(0.75)
+        .stroke();
+      doc.moveDown(0.45);
+      doc.font('Helvetica').fontSize(10).fillColor('#1E293B');
+    };
+
+    // Report Title Banner
+    doc
+      .font('Helvetica-Bold')
+      .fontSize(20)
+      .fillColor('#0F172A')
+      .text('LogSense AI — Root Cause Investigation Report');
+    doc
+      .font('Helvetica')
+      .fontSize(10)
+      .fillColor('#475569')
+      .text("Don't just detect errors. Understand why they happen.");
+
+    doc.moveDown(0.6);
+
+    // 1. Project & File Metadata
+    addSectionHeading('1. Investigation & File Metadata');
+    doc.text(`File Name: ${record.fileName}`);
+    doc.text(`Format & Size: ${record.fileFormat.toUpperCase()} · ${formatBytes(record.fileSizeBytes)}`);
+    doc.text(`Investigation ID: ${record.id}`);
+    doc.text(`Analyzed At: ${new Date(record.createdAt).toUTCString()}`);
+    doc.text(
+      `Log Time Window: ${summary.timeRange.start ?? 'N/A'} to ${summary.timeRange.end ?? 'N/A'} (${summary.timeRange.durationLabel})`
+    );
+    doc.text(
+      `Analysis Engine: ${report.mode === 'gemini' ? `Google Gemini (${report.modelName})` : 'Local Rule-Based Analysis Mode'}`
+    );
+    if (record.redaction.redactionCount > 0) {
+      doc.text(
+        `Security Redaction: ${record.redaction.redactionCount} credential/secret pattern(s) scrubbed before AI inspection (${record.redaction.redactionTypes.join(', ')}).`
+      );
+    }
+
+    // 2. Log Summary & Error Statistics
+    addSectionHeading('2. Log Summary & Severity Statistics');
+    doc.text(`Total Parsed Entries: ${summary.totalEntries} (Raw lines: ${summary.totalRawLines})`);
+    doc.text(`Overall Error Rate: ${summary.errorRatePercent}%`);
+    doc.text(
+      `Severity Breakdown — FATAL: ${summary.severityCounts.FATAL} | CRITICAL: ${summary.severityCounts.CRITICAL} | ERROR: ${summary.severityCounts.ERROR} | WARNING: ${summary.severityCounts.WARNING} | INFO: ${summary.severityCounts.INFO} | DEBUG: ${summary.severityCounts.DEBUG}`
+    );
+    if (summary.firstFailure) {
+      doc.moveDown(0.3);
+      doc
+        .font('Helvetica-Bold')
+        .text(`First Recorded Failure (Line ${summary.firstFailure.lineNumber} · ${summary.firstFailure.level}):`);
+      doc.font('Helvetica').text(summary.firstFailure.message);
+    }
+
+    // 3. Identified Patterns & Frequency Anomalies
+    addSectionHeading('3. Identified Error Patterns & Anomalies');
+    if (record.errorClusters.length === 0) {
+      doc.text('No recurring error or warning clusters detected.');
+    } else {
+      record.errorClusters.slice(0, 6).forEach((c, idx) => {
+        doc
+          .font('Helvetica-Bold')
+          .text(`${idx + 1}. [${c.level}] ${c.count} occurrences (${c.percentage}%) · ${c.similarityGroup}`);
+        doc
+          .font('Helvetica')
+          .fillColor('#334155')
+          .text(`   Sample: ${c.sampleMessage.slice(0, 180)}`)
+          .fillColor('#1E293B');
+      });
+    }
+
+    const spikes = record.anomalies.filter((a) => a.isAnomaly);
+    if (spikes.length > 0) {
+      doc.moveDown(0.4);
+      doc.font('Helvetica-Bold').text('Abnormal Frequency Spikes:');
+      doc.font('Helvetica');
+      spikes.slice(0, 4).forEach((s) => {
+        doc.text(
+          `• ${s.bucketLabel}: ${s.errorCount + s.criticalCount} failures (baseline avg ${s.baselineAvg}, z-score ${s.zScore})`
+        );
+      });
+    }
+
+    // 4. Root Cause Analysis
+    addSectionHeading('4. Root Cause Analysis');
+    doc.font('Helvetica-Bold').text('Executive Summary:');
+    doc.font('Helvetica').text(report.executiveSummary);
+    doc.moveDown(0.3);
+
+    doc.font('Helvetica-Bold').text('Trigger Event:');
+    doc.font('Helvetica').text(report.triggerEvent);
+    doc.moveDown(0.3);
+
+    doc.font('Helvetica-Bold').text('Probable Root Cause:');
+    doc.font('Helvetica').text(report.probableRootCause);
+    doc.moveDown(0.3);
+
+    doc
+      .font('Helvetica-Bold')
+      .text(`Confidence Assessment: ${report.confidence.level} (${report.confidence.score}%)`);
+    doc.font('Helvetica').text(report.confidence.rationale);
+
+    doc.moveDown(0.4);
+    doc.font('Helvetica-Bold').text('Confirmed Observations (Direct Log Facts):');
+    doc.font('Helvetica');
+    report.confirmedObservations.forEach((obs) => doc.text(`• ${obs}`));
+
+    doc.moveDown(0.4);
+    doc.font('Helvetica-Bold').text('Reasoned Hypotheses:');
+    doc.font('Helvetica');
+    report.hypotheses.forEach((hyp) => doc.text(`• ${hyp}`));
+
+    if (report.alternativeCauses.length > 0) {
+      doc.moveDown(0.4);
+      doc.font('Helvetica-Bold').text('Alternative Possible Causes:');
+      doc.font('Helvetica');
+      report.alternativeCauses.forEach((alt) => doc.text(`• ${alt}`));
+    }
+
+    // 5. Supporting Log Evidence
+    addSectionHeading('5. Supporting Log Evidence');
+    if (report.supportingEvidence.length === 0) {
+      doc.text('No specific log lines cited.');
+    } else {
+      report.supportingEvidence.forEach((ev) => {
+        doc
+          .font('Courier-Bold')
+          .fontSize(9)
+          .fillColor('#0F172A')
+          .text(`L${ev.lineNumber} [${ev.level}] ${ev.timestamp}`);
+        doc
+          .font('Courier')
+          .fontSize(8.5)
+          .fillColor('#334155')
+          .text(`  ${ev.excerpt}`);
+        doc
+          .font('Helvetica')
+          .fontSize(9.5)
+          .fillColor('#475569')
+          .text(`  Relevance: ${ev.relevance}`);
+        doc.moveDown(0.25);
+      });
+      doc.font('Helvetica').fontSize(10).fillColor('#1E293B');
+    }
+
+    // 6. AI Recommendations & Prevention
+    addSectionHeading('6. Debugging Steps, Solutions & Prevention');
+    report.recommendations.forEach((rec, idx) => {
+      doc.font('Helvetica-Bold').text(`${idx + 1}. ${rec.title}`);
+      doc.font('Helvetica').text(rec.explanation);
+      if (rec.debuggingSteps.length > 0) {
+        doc.font('Helvetica-Bold').text('   Debugging Steps:');
+        doc.font('Helvetica');
+        rec.debuggingSteps.forEach((step) => doc.text(`   - ${step}`));
+      }
+      if (rec.possibleSolutions.length > 0) {
+        doc.font('Helvetica-Bold').text('   Possible Solutions:');
+        doc.font('Helvetica');
+        rec.possibleSolutions.forEach((sol) => doc.text(`   - ${sol}`));
+      }
+      if (rec.preventionSteps.length > 0) {
+        doc.font('Helvetica-Bold').text('   Prevention Recommendations:');
+        doc.font('Helvetica');
+        rec.preventionSteps.forEach((prev) => doc.text(`   - ${prev}`));
+      }
+      doc.moveDown(0.4);
+    });
+
+    doc.end();
+  });
+}

@@ -1,0 +1,6 @@
+{
+  "name": "LogSense AI",
+  "description": "Intelligent application log analysis, pattern detection, and AI-powered root cause identification assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
