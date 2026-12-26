@@ -5,6 +5,12 @@
   --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
   --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-charcoal-950: #0f1115;
+  --color-charcoal-900: #161920;
+  --color-charcoal-850: #1b1f27;
+  --color-charcoal-800: #222732;
+  --color-charcoal-700: #2e3442;
 }
 
 @layer base {
@@ -20,13 +26,30 @@
     font-family: var(--font-display);
     text-wrap: balance;
   }
+
+  /* Clear, accessible keyboard focus indicator across the workspace */
+  :focus-visible {
+    outline: 2px solid #3b82f6;
+    outline-offset: 2px;
+  }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
-/* Subtle theme-aware scrollbars for log tables and panels */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Subtle charcoal-aware scrollbars for logs, timeline, and drawers */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
@@ -37,10 +60,10 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.35);
+  background: rgba(139, 149, 167, 0.3);
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.55);
+  background: rgba(139, 149, 167, 0.5);
 }

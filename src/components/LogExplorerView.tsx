@@ -1,5 +1,13 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronLeft, ChevronRight, Layers, List, Search } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Layers,
+  List,
+  MessageSquare,
+  Search,
+} from 'lucide-react';
 import type {
   InvestigationRecord,
   LogLevel,
@@ -14,6 +22,7 @@ interface LogExplorerViewProps {
   settings: WorkspaceSettings;
   onClearHighlight: () => void;
   onNavigateUpload: () => void;
+  onAskAiAboutEvent?: (entry: ParsedLogEntry) => void;
 }
 
 const SEVERITY_TEXT_COLORS: Record<LogLevel, string> = {
@@ -23,7 +32,7 @@ const SEVERITY_TEXT_COLORS: Record<LogLevel, string> = {
   WARNING: 'text-amber-600 dark:text-amber-400',
   INFO: 'text-emerald-600 dark:text-emerald-400',
   DEBUG: 'text-sky-600 dark:text-sky-400',
-  UNKNOWN: 'text-slate-500 dark:text-slate-400',
+  UNKNOWN: 'text-neutral-500 dark:text-neutral-400',
 };
 
 const LEVEL_TABS: Array<'ALL' | LogLevel> = [
@@ -73,7 +82,7 @@ function HighlightedMessage({
           return (
             <span
               key={idx}
-              className="rounded-xs bg-red-500/15 px-0.5 font-semibold text-orange-700 dark:text-orange-300"
+              className="rounded-xs bg-orange-500/15 px-0.5 font-semibold text-orange-700 dark:text-orange-300"
             >
               {part}
             </span>
@@ -102,6 +111,7 @@ export function LogExplorerView({
   settings,
   onClearHighlight,
   onNavigateUpload,
+  onAskAiAboutEvent,
 }: LogExplorerViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [levelFilter, setLevelFilter] = useState<'ALL' | LogLevel>(initialLevelFilter);
@@ -145,6 +155,8 @@ export function LogExplorerView({
       if (levelFilter !== 'ALL') {
         if (levelFilter === 'CRITICAL') {
           if (entry.level !== 'CRITICAL' && entry.level !== 'FATAL') return false;
+        } else if (levelFilter === 'INFO') {
+          if (entry.level !== 'INFO' && entry.level !== 'DEBUG') return false;
         } else if (entry.level !== levelFilter) {
           return false;
         }
@@ -220,19 +232,19 @@ export function LogExplorerView({
 
   if (!investigation) {
     return (
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-10 text-center space-y-3">
-        <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-          No Log File Loaded
+      <div className="rounded-lg border border-neutral-200 dark:border-[#262b36] bg-white dark:bg-[#161920] p-10 text-center space-y-3">
+        <h2 className="text-base font-semibold text-neutral-900 dark:text-white">
+          No log file loaded
         </h2>
-        <p className="text-xs text-slate-600 dark:text-slate-400">
-          Upload a log file or load a sample incident to inspect parsed entries and surrounding context.
+        <p className="text-xs text-neutral-600 dark:text-neutral-400">
+          Upload a log file or load a sample scenario to search, filter, and inspect raw log entries.
         </p>
         <button
           type="button"
           onClick={onNavigateUpload}
-          className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500"
+          className="rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500"
         >
-          New Investigation
+          Upload logs
         </button>
       </div>
     );
@@ -274,10 +286,10 @@ export function LogExplorerView({
   return (
     <div className="space-y-4">
       {/* Toolbar */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-4 space-y-3 shadow-xs dark:shadow-none">
+      <div className="rounded-lg border border-neutral-200 dark:border-[#262b36] bg-white dark:bg-[#161920] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="relative flex-1 min-w-[240px]">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
             <input
               type="text"
               value={searchQuery}
@@ -286,7 +298,8 @@ export function LogExplorerView({
                 if (highlightedLine !== null) onClearHighlight();
               }}
               placeholder="Search messages, keywords, trace IDs, or line numbers..."
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0b111d] py-2 pl-9 pr-3 font-mono text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+              aria-label="Search log entries"
+              className="w-full rounded-md border border-neutral-300 dark:border-[#2e3442] bg-neutral-50 dark:bg-[#0f1115] py-1.5 pl-9 pr-3 font-mono text-xs text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 dark:placeholder:text-neutral-500"
             />
           </div>
 
@@ -295,9 +308,9 @@ export function LogExplorerView({
               value={serviceFilter}
               onChange={(e) => setServiceFilter(e.target.value)}
               aria-label="Filter by service"
-              className="rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0b111d] px-3 py-2 text-xs text-slate-800 dark:text-slate-200 focus:border-blue-500 focus:outline-none"
+              className="rounded-md border border-neutral-300 dark:border-[#2e3442] bg-neutral-50 dark:bg-[#0f1115] px-2.5 py-1.5 text-xs text-neutral-800 dark:text-neutral-200"
             >
-              <option value="ALL">All Services ({services.length})</option>
+              <option value="ALL">All services ({services.length})</option>
               {services.map((svc) => (
                 <option key={svc} value={svc}>
                   {svc}
@@ -305,14 +318,15 @@ export function LogExplorerView({
               ))}
             </select>
 
-            <div className="flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-[#090d16] p-1">
+            <div className="flex items-center gap-0.5 rounded-md border border-neutral-200 dark:border-[#262b36] bg-neutral-100 dark:bg-[#0f1115] p-0.5">
               <button
                 type="button"
+                aria-pressed={viewMode === 'flat'}
                 onClick={() => setViewMode('flat')}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors ${
                   viewMode === 'flat'
-                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    ? 'bg-white dark:bg-[#222732] text-neutral-900 dark:text-white shadow-xs'
+                    : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
                 }`}
               >
                 <List className="h-3.5 w-3.5" />
@@ -320,11 +334,12 @@ export function LogExplorerView({
               </button>
               <button
                 type="button"
+                aria-pressed={viewMode === 'grouped'}
                 onClick={() => setViewMode('grouped')}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors ${
                   viewMode === 'grouped'
-                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    ? 'bg-white dark:bg-[#222732] text-neutral-900 dark:text-white shadow-xs'
+                    : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
                 }`}
               >
                 <Layers className="h-3.5 w-3.5" />
@@ -336,16 +351,17 @@ export function LogExplorerView({
 
         {/* Severity & Timestamp Filters */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-[#090d16] p-1">
+          <div className="flex flex-wrap items-center gap-0.5 rounded-md border border-neutral-200 dark:border-[#262b36] bg-neutral-100 dark:bg-[#0f1115] p-0.5">
             {LEVEL_TABS.map((lvl) => (
               <button
                 key={lvl}
                 type="button"
+                aria-pressed={levelFilter === lvl}
                 onClick={() => setLevelFilter(lvl)}
-                className={`rounded-md px-2.5 py-1 font-mono text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                className={`rounded px-2.5 py-1 font-mono text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                   levelFilter === lvl
-                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    ? 'bg-white dark:bg-[#222732] text-neutral-900 dark:text-white shadow-xs'
+                    : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
                 }`}
               >
                 {lvl}
@@ -354,7 +370,7 @@ export function LogExplorerView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <label className="text-slate-600 dark:text-slate-400" htmlFor="ts-from">
+            <label className="text-neutral-500 dark:text-neutral-400" htmlFor="ts-from">
               From
             </label>
             <input
@@ -363,9 +379,9 @@ export function LogExplorerView({
               value={fromTime}
               onChange={(e) => setFromTime(e.target.value)}
               placeholder="2026-12-21T08:40:00Z"
-              className="w-40 rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0b111d] px-2.5 py-1 font-mono text-[11px] text-slate-800 dark:text-slate-200 placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:border-blue-500 focus:outline-none"
+              className="w-40 rounded-md border border-neutral-300 dark:border-[#2e3442] bg-neutral-50 dark:bg-[#0f1115] px-2.5 py-1 font-mono text-[11px] text-neutral-800 dark:text-neutral-200 placeholder:text-neutral-400 dark:placeholder:text-neutral-500"
             />
-            <label className="text-slate-600 dark:text-slate-400" htmlFor="ts-to">
+            <label className="text-neutral-500 dark:text-neutral-400" htmlFor="ts-to">
               To
             </label>
             <input
@@ -374,7 +390,7 @@ export function LogExplorerView({
               value={toTime}
               onChange={(e) => setToTime(e.target.value)}
               placeholder="2026-12-21T09:00:00Z"
-              className="w-40 rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0b111d] px-2.5 py-1 font-mono text-[11px] text-slate-800 dark:text-slate-200 placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:border-blue-500 focus:outline-none"
+              className="w-40 rounded-md border border-neutral-300 dark:border-[#2e3442] bg-neutral-50 dark:bg-[#0f1115] px-2.5 py-1 font-mono text-[11px] text-neutral-800 dark:text-neutral-200 placeholder:text-neutral-400 dark:placeholder:text-neutral-500"
             />
             {(fromTime ||
               toTime ||
@@ -400,7 +416,7 @@ export function LogExplorerView({
         </div>
 
         {highlightedLine !== null && (
-          <div className="flex items-center justify-between rounded-lg border border-blue-500/30 bg-blue-50 dark:bg-blue-500/10 px-3 py-1.5 text-xs text-blue-700 dark:text-blue-200">
+          <div className="flex items-center justify-between rounded-md border border-blue-500/35 bg-blue-500/10 px-3 py-1.5 text-xs text-blue-700 dark:text-blue-200">
             <span className="font-mono">Jumped to cited log entry at Line {highlightedLine}</span>
             <button
               type="button"
@@ -414,9 +430,9 @@ export function LogExplorerView({
       </div>
 
       {viewMode === 'grouped' ? (
-        <div className="space-y-2.5">
+        <div className="space-y-2">
           {groupedEntries.length === 0 ? (
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0b111d] p-8 text-center text-xs text-slate-600 dark:text-slate-400">
+            <div className="rounded-lg border border-neutral-200 dark:border-[#262b36] bg-white dark:bg-[#161920] p-8 text-center text-xs text-neutral-600 dark:text-neutral-400">
               No log entries match the active filters.
             </div>
           ) : (
@@ -425,48 +441,49 @@ export function LogExplorerView({
               return (
                 <div
                   key={group.key}
-                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] overflow-hidden"
+                  className="rounded-lg border border-neutral-200 dark:border-[#262b36] bg-white dark:bg-[#161920] overflow-hidden"
                 >
                   <button
                     type="button"
+                    aria-expanded={isOpen}
                     onClick={() => toggleGroup(group.key)}
-                    className="flex w-full items-center justify-between gap-4 px-4 py-3 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/30"
+                    className="flex w-full items-center justify-between gap-4 px-4 py-3 text-left transition-colors hover:bg-neutral-50 dark:hover:bg-[#1b1f27]"
                   >
-                    <div className="min-w-0 flex-1 space-y-1">
+                    <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="flex items-center gap-2 font-mono text-xs">
                         <span className={`font-semibold ${SEVERITY_TEXT_COLORS[group.level]}`}>
                           {group.level}
                         </span>
-                        <span className="text-slate-400 dark:text-slate-600">·</span>
-                        <span className="tabular-nums text-slate-700 dark:text-slate-200">
+                        <span className="text-neutral-400">·</span>
+                        <span className="tabular-nums text-neutral-700 dark:text-neutral-200">
                           {group.entries.length} occurrence(s)
                         </span>
                       </div>
-                      <p className="truncate font-mono text-xs text-slate-700 dark:text-slate-300">
+                      <p className="truncate font-mono text-xs text-neutral-700 dark:text-neutral-300">
                         {group.template}
                       </p>
                     </div>
                     {isOpen ? (
-                      <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" />
+                      <ChevronDown className="h-4 w-4 text-neutral-400 shrink-0" />
                     ) : (
-                      <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+                      <ChevronRight className="h-4 w-4 text-neutral-400 shrink-0" />
                     )}
                   </button>
                   {isOpen && (
-                    <div className="border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0b111d] divide-y divide-slate-200 dark:divide-slate-800/60">
+                    <div className="border-t border-neutral-200 dark:border-[#222732] bg-neutral-50 dark:bg-[#0f1115] divide-y divide-neutral-200 dark:divide-[#222732]">
                       {group.entries.slice(0, 20).map((entry) => (
                         <div
                           key={entry.lineNumber}
                           className="flex items-start justify-between gap-4 px-4 py-2 font-mono text-xs"
                         >
                           <div className="min-w-0 flex-1">
-                            <span className="mr-3 tabular-nums text-slate-500">
+                            <span className="mr-3 tabular-nums text-neutral-500">
                               L{entry.lineNumber}
                             </span>
-                            <span className="mr-3 text-slate-500 dark:text-slate-400">
+                            <span className="mr-3 text-neutral-500 dark:text-neutral-400">
                               {formatTs(entry.timestamp, settings.timestampFormat)}
                             </span>
-                            <span className="text-slate-800 dark:text-slate-200 break-words">
+                            <span className="text-neutral-800 dark:text-neutral-200 break-words">
                               <HighlightedMessage
                                 text={entry.message}
                                 searchQuery={searchQuery}
@@ -497,10 +514,10 @@ export function LogExplorerView({
           )}
         </div>
       ) : (
-        <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0b111d] shadow-xs dark:shadow-none">
-          <div className="max-h-[600px] overflow-auto">
+        <div className="overflow-hidden rounded-lg border border-neutral-200 dark:border-[#262b36] bg-white dark:bg-[#161920]">
+          <div className="max-h-[620px] overflow-auto">
             <table className="w-full border-collapse text-left font-mono text-xs">
-              <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0f1624] text-slate-600 dark:text-slate-400">
+              <thead className="sticky top-0 z-10 border-b border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#1b1f27] text-neutral-600 dark:text-neutral-400">
                 <tr>
                   <th className="w-16 px-3 py-2.5 font-medium">Line</th>
                   <th className="w-48 px-3 py-2.5 font-medium">Timestamp</th>
@@ -509,12 +526,12 @@ export function LogExplorerView({
                   <th className="px-3 py-2.5 font-medium">Message</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800/60">
+              <tbody className="divide-y divide-neutral-200 dark:divide-[#222732]">
                 {pagedEntries.length === 0 ? (
                   <tr>
                     <td
                       colSpan={5}
-                      className="px-4 py-10 text-center font-sans text-xs text-slate-600 dark:text-slate-400"
+                      className="px-4 py-10 text-center font-sans text-xs text-neutral-600 dark:text-neutral-400"
                     >
                       No log entries match the active filters.
                     </td>
@@ -536,16 +553,17 @@ export function LogExplorerView({
                         }}
                         className={`align-top transition-colors ${
                           isHighlighted
-                            ? 'bg-blue-50 dark:bg-blue-500/15 ring-1 ring-inset ring-blue-500/50'
-                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/35'
+                            ? 'bg-blue-500/12'
+                            : 'hover:bg-neutral-50 dark:hover:bg-[#1b1f27]'
                         }`}
                       >
-                        <td className="px-3 py-2 tabular-nums text-slate-500">
+                        <td className="px-3 py-2 tabular-nums text-neutral-500">
                           <button
                             type="button"
                             onClick={() => toggleExpand(entry.lineNumber)}
+                            aria-expanded={isExpanded}
                             aria-label={`Expand log entry line ${entry.lineNumber}`}
-                            className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                            className="inline-flex items-center gap-1 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white"
                           >
                             {isExpanded ? (
                               <ChevronDown className="h-3.5 w-3.5" />
@@ -555,7 +573,7 @@ export function LogExplorerView({
                             <span>{entry.lineNumber}</span>
                           </button>
                         </td>
-                        <td className="px-3 py-2 tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        <td className="px-3 py-2 tabular-nums text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
                           {formatTs(entry.timestamp, settings.timestampFormat)}
                         </td>
                         <td
@@ -563,10 +581,10 @@ export function LogExplorerView({
                         >
                           {entry.level}
                         </td>
-                        <td className="px-3 py-2 text-slate-700 dark:text-slate-300 truncate max-w-[160px]">
+                        <td className="px-3 py-2 text-neutral-700 dark:text-neutral-300 truncate max-w-[160px]">
                           {entry.service}
                         </td>
-                        <td className="px-3 py-2 text-slate-900 dark:text-slate-200 break-words">
+                        <td className="px-3 py-2 text-neutral-900 dark:text-neutral-200 break-words">
                           <button
                             type="button"
                             onClick={() => toggleExpand(entry.lineNumber)}
@@ -578,50 +596,68 @@ export function LogExplorerView({
                             />
                           </button>
                           {isExpanded && (
-                            <div className="mt-2.5 space-y-2.5 border-t border-slate-200 dark:border-slate-800 pt-2.5 text-[11px] text-slate-600 dark:text-slate-400">
-                              <div className="flex flex-wrap gap-4">
-                                <span>
-                                  Source: <strong className="text-slate-800 dark:text-slate-200">{entry.service}</strong>
-                                </span>
-                                {entry.traceId && (
+                            <div className="mt-2.5 space-y-2.5 border-t border-neutral-200 dark:border-[#262b36] pt-2.5 text-[11px] text-neutral-600 dark:text-neutral-400">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap gap-3">
                                   <span>
-                                    Trace ID: <strong className="text-blue-600 dark:text-blue-300">{entry.traceId}</strong>
+                                    Source:{' '}
+                                    <strong className="text-neutral-800 dark:text-neutral-200">
+                                      {entry.service}
+                                    </strong>
                                   </span>
+                                  {entry.traceId && (
+                                    <span>
+                                      Trace ID:{' '}
+                                      <strong className="text-blue-600 dark:text-blue-400">
+                                        {entry.traceId}
+                                      </strong>
+                                    </span>
+                                  )}
+                                </div>
+                                {onAskAiAboutEvent && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onAskAiAboutEvent(entry)}
+                                    className="inline-flex items-center gap-1 rounded border border-neutral-300 dark:border-[#2e3442] bg-neutral-50 dark:bg-[#1b1f27] px-2 py-1 font-sans text-[11px] font-medium text-neutral-800 dark:text-neutral-200 hover:border-blue-500"
+                                  >
+                                    <MessageSquare className="h-3 w-3 text-blue-500" />
+                                    Ask AI
+                                  </button>
                                 )}
                               </div>
 
                               {settings.showNormalizedTemplates && (
                                 <div>
-                                  <span className="text-slate-500">Pattern Template: </span>
-                                  <span className="text-purple-700 dark:text-purple-300">
+                                  <span className="text-neutral-500">Pattern template: </span>
+                                  <span className="text-neutral-800 dark:text-neutral-200">
                                     {entry.normalizedMessage}
                                   </span>
                                 </div>
                               )}
 
                               <div>
-                                <span className="text-slate-500">Original Log Entry:</span>
-                                <pre className="mt-1 whitespace-pre-wrap rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090d16] p-2.5 text-[11px] text-slate-800 dark:text-slate-300">
+                                <span className="text-neutral-500">Original log entry:</span>
+                                <pre className="mt-1 whitespace-pre-wrap rounded-md border border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#0f1115] p-2.5 text-[11px] text-neutral-800 dark:text-neutral-200">
                                   {entry.raw}
                                 </pre>
                               </div>
 
                               {contextLines.length > 1 && (
                                 <div>
-                                  <span className="text-slate-500">
-                                    Surrounding Log Context (±3 lines):
+                                  <span className="text-neutral-500">
+                                    Surrounding context (±3 lines):
                                   </span>
-                                  <div className="mt-1 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090d16] divide-y divide-slate-200 dark:divide-slate-800/70">
+                                  <div className="mt-1 rounded-md border border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#0f1115] divide-y divide-neutral-200 dark:divide-[#222732]">
                                     {contextLines.map((ctx) => (
                                       <div
                                         key={ctx.lineNumber}
                                         className={`flex gap-3 px-2.5 py-1.5 ${
                                           ctx.lineNumber === entry.lineNumber
-                                            ? 'bg-blue-50 dark:bg-blue-500/15 font-semibold text-slate-900 dark:text-white'
-                                            : 'text-slate-600 dark:text-slate-400'
+                                            ? 'bg-blue-500/12 font-semibold text-neutral-900 dark:text-white'
+                                            : 'text-neutral-600 dark:text-neutral-400'
                                         }`}
                                       >
-                                        <span className="w-10 shrink-0 tabular-nums text-slate-500">
+                                        <span className="w-10 shrink-0 tabular-nums text-neutral-500">
                                           L{ctx.lineNumber}
                                         </span>
                                         <span
@@ -646,11 +682,10 @@ export function LogExplorerView({
             </table>
           </div>
 
-          {/* Pagination Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0f1624] px-4 py-2.5 text-xs text-slate-600 dark:text-slate-400">
+          {/* Pagination */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#1b1f27] px-4 py-2.5 text-xs text-neutral-600 dark:text-neutral-400">
             <div className="font-mono tabular-nums">
-              Showing{' '}
-              {filteredEntries.length === 0 ? 0 : (safePage - 1) * pageSize + 1}–
+              Showing {filteredEntries.length === 0 ? 0 : (safePage - 1) * pageSize + 1}–
               {Math.min(safePage * pageSize, filteredEntries.length)} of{' '}
               {filteredEntries.length.toLocaleString()} entries
             </div>
@@ -660,7 +695,7 @@ export function LogExplorerView({
                 value={pageSize}
                 onChange={(e) => setPageSize(Number(e.target.value))}
                 aria-label="Rows per page"
-                className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0b111d] px-2 py-1 font-mono text-xs text-slate-800 dark:text-slate-200"
+                className="rounded-md border border-neutral-300 dark:border-[#2e3442] bg-white dark:bg-[#0f1115] px-2 py-1 font-mono text-xs text-neutral-800 dark:text-neutral-200"
               >
                 {[25, 50, 100, 250].map((size) => (
                   <option key={size} value={size}>
@@ -675,11 +710,11 @@ export function LogExplorerView({
                   disabled={safePage <= 1}
                   onClick={() => setPage((p) => Math.max(1, p - 1))}
                   aria-label="Previous page"
-                  className="rounded-md border border-slate-300 dark:border-slate-700 p-1 text-slate-700 dark:text-slate-300 hover:border-slate-400 disabled:opacity-40"
+                  className="rounded-md border border-neutral-300 dark:border-[#2e3442] p-1 text-neutral-700 dark:text-neutral-300 hover:border-blue-500 disabled:opacity-40"
                 >
                   <ChevronLeft className="h-4 w-4" />
                 </button>
-                <span className="px-2 font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                <span className="px-2 font-mono tabular-nums text-neutral-800 dark:text-neutral-200">
                   {safePage} / {totalPages}
                 </span>
                 <button
@@ -687,7 +722,7 @@ export function LogExplorerView({
                   disabled={safePage >= totalPages}
                   onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                   aria-label="Next page"
-                  className="rounded-md border border-slate-300 dark:border-slate-700 p-1 text-slate-700 dark:text-slate-300 hover:border-slate-400 disabled:opacity-40"
+                  className="rounded-md border border-neutral-300 dark:border-[#2e3442] p-1 text-neutral-700 dark:text-neutral-300 hover:border-blue-500 disabled:opacity-40"
                 >
                   <ChevronRight className="h-4 w-4" />
                 </button>

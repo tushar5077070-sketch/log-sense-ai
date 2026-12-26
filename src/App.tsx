@@ -2,13 +2,12 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   BrainCircuit,
-  Download,
+  Clock,
   FileSearch,
   FileText,
   History,
-  LayoutDashboard,
   Menu,
-  MessageSquareCode,
+  MessageSquare,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -24,6 +23,7 @@ import type {
   InvestigationRecord,
   InvestigationStatus,
   LogLevel,
+  ParsedLogEntry,
   SampleLogMeta,
   WorkspaceSettings,
 } from './types/logsense';
@@ -31,33 +31,31 @@ import {
   AnalysisProgressPanel,
   type PipelineProgressState,
 } from './components/AnalysisProgressPanel';
-import { AssistantView } from './components/AssistantView';
+import { AssistantDrawer } from './components/AssistantDrawer';
 import { HistoryView } from './components/HistoryView';
 import { LogExplorerView } from './components/LogExplorerView';
-import { OverviewView } from './components/OverviewView';
 import { ReportsView } from './components/ReportsView';
 import { RootCauseView } from './components/RootCauseView';
 import { SettingsView } from './components/SettingsView';
+import { TimelineView } from './components/TimelineView';
 import { ToastContainer, type ToastItem } from './components/Toast';
 import { UploadView } from './components/UploadView';
 
 type NavSection =
-  | 'overview'
-  | 'upload'
+  | 'timeline'
   | 'explorer'
   | 'root-cause'
-  | 'assistant'
+  | 'upload'
   | 'history'
   | 'reports'
   | 'settings';
 
-const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof LayoutDashboard }> = [
-  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'upload', label: 'New Investigation', icon: PlusCircle },
+const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof Clock }> = [
+  { id: 'timeline', label: 'Incident Timeline', icon: Clock },
   { id: 'explorer', label: 'Log Explorer', icon: FileSearch },
-  { id: 'root-cause', label: 'Root Cause Analysis', icon: BrainCircuit },
-  { id: 'assistant', label: 'AI Assistant', icon: MessageSquareCode },
-  { id: 'history', label: 'Investigation History', icon: History },
+  { id: 'root-cause', label: 'Root Cause', icon: BrainCircuit },
+  { id: 'upload', label: 'Upload Logs', icon: PlusCircle },
+  { id: 'history', label: 'History', icon: History },
   { id: 'reports', label: 'Reports', icon: FileText },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
@@ -81,7 +79,7 @@ function loadSavedSettings(): WorkspaceSettings {
 }
 
 export default function App() {
-  const [activeNav, setActiveNav] = useState<NavSection>('overview');
+  const [activeNav, setActiveNav] = useState<NavSection>('timeline');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -91,14 +89,31 @@ export default function App() {
   const [history, setHistory] = useState<InvestigationListItem[]>([]);
   const [activeInvestigation, setActiveInvestigation] =
     useState<InvestigationRecord | null>(null);
+
+  const [selectedEventLine, setSelectedEventLine] = useState<number | null>(null);
   const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
   const [explorerLevelFilter, setExplorerLevelFilter] = useState<'ALL' | LogLevel>('ALL');
+
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const [assistantDraft, setAssistantDraft] = useState<string | null>(null);
 
   const [settings, setSettings] = useState<WorkspaceSettings>(loadSavedSettings);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', settings.theme === 'dark');
   }, [settings.theme]);
+
+  // Global shortcut: Ctrl/Cmd + J toggles the AI Assistant drawer
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        setAssistantOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const [analyzing, setAnalyzing] = useState(false);
   const [progress, setProgress] = useState<PipelineProgressState | null>(null);
@@ -176,6 +191,8 @@ export default function App() {
                 investigation: InvestigationRecord;
               };
               setActiveInvestigation(detail.investigation);
+              const firstLine = detail.investigation.summary.firstFailure?.lineNumber ?? null;
+              setSelectedEventLine(firstLine);
             }
           }
         }
@@ -281,10 +298,11 @@ export default function App() {
       const res = await fetcher();
       const record = await consumeAnalysisStream(res, sourceName);
       setActiveInvestigation(record);
+      setSelectedEventLine(record.summary.firstFailure?.lineNumber ?? null);
       setHighlightedLine(null);
       setExplorerLevelFilter('ALL');
       setChatError(null);
-      setActiveNav('root-cause');
+      setActiveNav('timeline');
       await refreshHistory();
       pushToast(
         'success',
@@ -326,7 +344,10 @@ export default function App() {
     );
   };
 
-  const handleRunSample = (sampleId: string, mode: 'auto' | 'local' = settings.defaultAnalysisMode) => {
+  const handleRunSample = (
+    sampleId: string,
+    mode: 'auto' | 'local' = settings.defaultAnalysisMode
+  ) => {
     const sampleMeta = samples.find((s) => s.id === sampleId);
     const label = sampleMeta?.fileName ?? sampleId;
     setActiveNav('upload');
@@ -405,10 +426,11 @@ export default function App() {
         throw new Error(data.error ?? 'Could not load investigation.');
       }
       setActiveInvestigation(data.investigation);
+      setSelectedEventLine(data.investigation.summary.firstFailure?.lineNumber ?? null);
       setHighlightedLine(null);
       setExplorerLevelFilter('ALL');
       setChatError(null);
-      setActiveNav('root-cause');
+      setActiveNav('timeline');
       pushToast('info', 'Investigation loaded', data.investigation.fileName);
     } catch (err) {
       pushToast('error', 'Load failed', err instanceof Error ? err.message : undefined);
@@ -421,6 +443,7 @@ export default function App() {
       if (!res.ok) throw new Error('Could not delete investigation.');
       if (activeInvestigation?.id === id) {
         setActiveInvestigation(null);
+        setSelectedEventLine(null);
       }
       await refreshHistory();
       pushToast('info', 'Investigation deleted');
@@ -458,7 +481,13 @@ export default function App() {
     }
   };
 
-  const handleInspectLine = (lineNumber: number) => {
+  // Opens the event context side panel on the Incident Timeline without discarding active view context
+  const handleInspectLineInTimeline = (lineNumber: number) => {
+    setSelectedEventLine(lineNumber);
+    setActiveNav('timeline');
+  };
+
+  const handleOpenExplorerAtLine = (lineNumber: number) => {
     setExplorerLevelFilter('ALL');
     setHighlightedLine(lineNumber);
     setActiveNav('explorer');
@@ -470,28 +499,41 @@ export default function App() {
     setActiveNav('explorer');
   };
 
+  const handleAskAiAboutEvent = (entry: ParsedLogEntry) => {
+    setAssistantDraft(
+      `What caused line ${entry.lineNumber} (${entry.level} in ${entry.service}): "${entry.message.slice(0, 120)}"?`
+    );
+    setAssistantOpen(true);
+  };
+
+  const navLabel = NAV_ITEMS.find((n) => n.id === activeNav)?.label ?? 'Incident Timeline';
+
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 flex">
-      {/* Persistent Collapsible Desktop Sidebar */}
+    <div className="min-h-screen bg-[#f6f7f9] dark:bg-[#0f1115] text-neutral-900 dark:text-neutral-100 flex">
+      {/* Skip to main content for keyboard navigation */}
+      <a
+        href="#workspace-main"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[60] focus:rounded-md focus:bg-blue-600 focus:px-3 focus:py-2 focus:text-xs focus:font-medium focus:text-white"
+      >
+        Skip to workspace content
+      </a>
+
+      {/* Persistent Collapsible Sidebar */}
       <aside
-        className={`hidden lg:flex shrink-0 flex-col border-r border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0b101b] transition-[width] duration-200 ${
-          sidebarCollapsed ? 'w-[68px]' : 'w-64'
+        aria-label="Workspace navigation"
+        className={`hidden lg:flex shrink-0 flex-col border-r border-neutral-200 dark:border-[#262b36] bg-white dark:bg-[#161920] transition-[width] duration-200 ${
+          sidebarCollapsed ? 'w-[64px]' : 'w-60'
         }`}
       >
-        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800/90 px-4 py-4">
+        <div className="flex items-center justify-between border-b border-neutral-200 dark:border-[#262b36] px-3.5 py-3.5">
           <div className="flex items-center gap-2.5 overflow-hidden">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-blue-600 to-purple-600 text-white shadow-sm">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-blue-600 text-white">
               <Activity className="h-4 w-4" />
             </div>
             {!sidebarCollapsed && (
-              <div className="min-w-0">
-                <span className="block font-display text-sm font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
-                  LogSense AI
-                </span>
-                <span className="block text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                  Observability &amp; RCA
-                </span>
-              </div>
+              <span className="font-display text-sm font-bold tracking-tight text-neutral-900 dark:text-white whitespace-nowrap">
+                LogSense AI
+              </span>
             )}
           </div>
           <button
@@ -499,7 +541,7 @@ export default function App() {
             onClick={() => setSidebarCollapsed((c) => !c)}
             aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
             title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            className="rounded-md p-1 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white shrink-0"
+            className="rounded p-1 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-[#222732] hover:text-neutral-900 dark:hover:text-white shrink-0"
           >
             {sidebarCollapsed ? (
               <PanelLeftOpen className="h-4 w-4" />
@@ -509,7 +551,7 @@ export default function App() {
           </button>
         </div>
 
-        <nav className="flex-1 space-y-1 px-2.5 py-4">
+        <nav className="flex-1 space-y-0.5 px-2 py-3">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeNav === item.id;
@@ -517,14 +559,15 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
                 title={sidebarCollapsed ? item.label : undefined}
                 onClick={() => setActiveNav(item.id)}
-                className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
                   sidebarCollapsed ? 'justify-center px-2' : ''
                 } ${
                   active
-                    ? 'bg-blue-50 dark:bg-blue-600/15 text-blue-700 dark:text-blue-400 border border-blue-200 dark:border-blue-500/30'
-                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/50 hover:text-slate-900 dark:hover:text-slate-100 border border-transparent'
+                    ? 'bg-blue-500/12 text-blue-700 dark:text-blue-400'
+                    : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-[#1b1f27] hover:text-neutral-900 dark:hover:text-neutral-100'
                 }`}
               >
                 <Icon className="h-4 w-4 shrink-0" />
@@ -532,31 +575,44 @@ export default function App() {
               </button>
             );
           })}
+
+          <div className="my-2 border-t border-neutral-200 dark:border-[#222732]" />
+
+          <button
+            type="button"
+            title={sidebarCollapsed ? 'AI Assistant (Ctrl+J)' : undefined}
+            onClick={() => setAssistantOpen(true)}
+            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-300 transition-colors hover:bg-neutral-100 dark:hover:bg-[#1b1f27] hover:text-neutral-900 dark:hover:text-white whitespace-nowrap ${
+              sidebarCollapsed ? 'justify-center px-2' : 'justify-between'
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <MessageSquare className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+              {!sidebarCollapsed && <span>AI Assistant</span>}
+            </span>
+            {!sidebarCollapsed && (
+              <kbd className="font-mono text-[10px] text-neutral-400 dark:text-neutral-500">
+                ⌘J
+              </kbd>
+            )}
+          </button>
         </nav>
 
-        {/* Active Investigation Context & Theme Switcher */}
-        <div className="border-t border-slate-200 dark:border-slate-800/90 p-3.5 space-y-3">
+        {/* Active Investigation & Theme Footer */}
+        <div className="border-t border-neutral-200 dark:border-[#262b36] p-3 space-y-2.5">
           {!sidebarCollapsed &&
             (activeInvestigation ? (
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0f1624] p-3 space-y-1">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-slate-500 dark:text-slate-400">Active Case</span>
-                  <span
-                    className={`font-medium capitalize ${
-                      activeInvestigation.status === 'resolved'
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : activeInvestigation.status === 'investigating'
-                          ? 'text-blue-600 dark:text-blue-400'
-                          : 'text-amber-600 dark:text-amber-400'
-                    }`}
-                  >
+              <div className="rounded-md bg-neutral-50 dark:bg-[#0f1115] border border-neutral-200 dark:border-[#222732] px-3 py-2 space-y-0.5">
+                <div className="flex items-center justify-between text-[11px] text-neutral-500 dark:text-neutral-400">
+                  <span>Active case</span>
+                  <span className="capitalize font-medium text-neutral-800 dark:text-neutral-200">
                     {activeInvestigation.status}
                   </span>
                 </div>
-                <p className="truncate font-mono text-xs text-slate-900 dark:text-slate-200">
+                <p className="truncate font-mono text-xs text-neutral-900 dark:text-neutral-100">
                   {activeInvestigation.fileName}
                 </p>
-                <p className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                <p className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-neutral-400">
                   {activeInvestigation.summary.severityCounts.ERROR} err ·{' '}
                   {activeInvestigation.summary.severityCounts.CRITICAL +
                     activeInvestigation.summary.severityCounts.FATAL}{' '}
@@ -564,9 +620,7 @@ export default function App() {
                 </p>
               </div>
             ) : (
-              <p className="text-[11px] text-slate-500 px-0.5">
-                No active investigation selected.
-              </p>
+              <p className="px-1 text-[11px] text-neutral-500">No active investigation.</p>
             ))}
 
           <button
@@ -578,10 +632,8 @@ export default function App() {
               })
             }
             aria-label="Toggle color theme"
-            title={
-              settings.theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'
-            }
-            className={`flex w-full items-center gap-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0f1624] px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700 hover:text-slate-900 dark:hover:text-white transition-colors ${
+            title={settings.theme === 'dark' ? 'Switch to light mode' : 'Switch to charcoal dark'}
+            className={`flex w-full items-center gap-2 rounded-md border border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#0f1115] px-2.5 py-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:border-neutral-400 dark:hover:border-[#3b4252] transition-colors ${
               sidebarCollapsed ? 'justify-center px-2' : ''
             }`}
           >
@@ -591,34 +643,41 @@ export default function App() {
               <Moon className="h-3.5 w-3.5 shrink-0 text-blue-600" />
             )}
             {!sidebarCollapsed && (
-              <span>{settings.theme === 'dark' ? 'Light Theme' : 'Dark Theme'}</span>
+              <span>{settings.theme === 'dark' ? 'Light theme' : 'Dark theme'}</span>
             )}
           </button>
         </div>
       </aside>
 
-      {/* Mobile Drawer */}
+      {/* Mobile Drawer Navigation */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-50 flex lg:hidden">
-          <div
-            className="fixed inset-0 bg-slate-900/50 dark:bg-black/70"
+        <div
+          className="fixed inset-0 z-50 flex lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
+        >
+          <button
+            type="button"
+            aria-label="Close navigation menu"
+            className="fixed inset-0 bg-black/55"
             onClick={() => setMobileMenuOpen(false)}
           />
-          <aside className="relative z-10 flex w-64 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0b101b]">
-            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-5 py-4">
-              <span className="font-display text-base font-bold text-slate-900 dark:text-white">
+          <aside className="relative z-10 flex w-64 flex-col border-r border-neutral-200 dark:border-[#262b36] bg-white dark:bg-[#161920]">
+            <div className="flex items-center justify-between border-b border-neutral-200 dark:border-[#262b36] px-4 py-3.5">
+              <span className="font-display text-sm font-bold text-neutral-900 dark:text-white">
                 LogSense AI
               </span>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
                 aria-label="Close navigation menu"
-                className="text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                className="rounded p-1 text-neutral-500 hover:text-neutral-900 dark:hover:text-white"
               >
-                <X className="h-5 w-5" />
+                <X className="h-4 w-4" />
               </button>
             </div>
-            <nav className="flex-1 space-y-1 px-3 py-4">
+            <nav className="flex-1 space-y-0.5 px-2 py-3">
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const active = activeNav === item.id;
@@ -630,10 +689,10 @@ export default function App() {
                       setActiveNav(item.id);
                       setMobileMenuOpen(false);
                     }}
-                    className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${
+                    className={`flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors ${
                       active
-                        ? 'bg-blue-50 dark:bg-blue-600/15 text-blue-700 dark:text-blue-400'
-                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/50 hover:text-slate-900 dark:hover:text-slate-100'
+                        ? 'bg-blue-500/12 text-blue-700 dark:text-blue-400'
+                        : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-[#1b1f27]'
                     }`}
                   >
                     <Icon className="h-4 w-4 shrink-0" />
@@ -642,7 +701,7 @@ export default function App() {
                 );
               })}
             </nav>
-            <div className="border-t border-slate-200 dark:border-slate-800 p-3">
+            <div className="border-t border-neutral-200 dark:border-[#262b36] p-3">
               <button
                 type="button"
                 onClick={() =>
@@ -651,100 +710,119 @@ export default function App() {
                     theme: settings.theme === 'dark' ? 'light' : 'dark',
                   })
                 }
-                className="flex w-full items-center gap-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0f1624] px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300"
+                className="flex w-full items-center gap-2 rounded-md border border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#0f1115] px-3 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-300"
               >
                 {settings.theme === 'dark' ? (
                   <Sun className="h-3.5 w-3.5 text-amber-400" />
                 ) : (
                   <Moon className="h-3.5 w-3.5 text-blue-600" />
                 )}
-                <span>{settings.theme === 'dark' ? 'Light Theme' : 'Dark Theme'}</span>
+                <span>{settings.theme === 'dark' ? 'Light theme' : 'Dark theme'}</span>
               </button>
             </div>
           </aside>
         </div>
       )}
 
-      {/* Main Workspace */}
+      {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top Header */}
-        <header className="sticky top-0 z-20 flex items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800/90 bg-white/95 dark:bg-[#090d16]/95 px-6 py-3.5 backdrop-blur-xs">
+        {/* Clean Workspace Top Header */}
+        <header className="sticky top-0 z-20 flex items-center justify-between gap-4 border-b border-neutral-200 dark:border-[#262b36] bg-white/95 dark:bg-[#0f1115]/95 px-4 sm:px-6 py-3 backdrop-blur-xs">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open navigation menu"
-              className="rounded-md p-1.5 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white lg:hidden"
+              className="rounded-md p-1.5 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-[#1b1f27] hover:text-neutral-900 dark:hover:text-white lg:hidden"
             >
               <Menu className="h-5 w-5" />
             </button>
             <div className="flex items-center gap-2 text-sm min-w-0 truncate">
-              <span className="font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                {NAV_ITEMS.find((n) => n.id === activeNav)?.label}
+              <span className="font-medium text-neutral-800 dark:text-neutral-200 whitespace-nowrap">
+                {navLabel}
               </span>
               {activeInvestigation && (
                 <>
-                  <span className="text-slate-300 dark:text-slate-600">/</span>
-                  <span className="font-mono text-xs text-slate-900 dark:text-slate-200 truncate">
-                    {activeInvestigation.fileName}
+                  <span className="text-neutral-400 dark:text-neutral-600" aria-hidden="true">
+                    /
                   </span>
-                  <span className="text-slate-300 dark:text-slate-600 hidden sm:inline">·</span>
-                  <span
-                    className={`hidden sm:inline text-xs font-medium capitalize whitespace-nowrap ${
-                      activeInvestigation.status === 'resolved'
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : activeInvestigation.status === 'investigating'
-                          ? 'text-blue-600 dark:text-blue-400'
-                          : 'text-amber-600 dark:text-amber-400'
-                    }`}
-                  >
-                    {activeInvestigation.status}
+                  <span className="font-mono text-xs text-neutral-600 dark:text-neutral-400 truncate">
+                    {activeInvestigation.fileName}
                   </span>
                 </>
               )}
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            {activeInvestigation && (
-              <a
-                href={`/api/investigations/${activeInvestigation.id}/report.pdf`}
-                download
-                onClick={() => pushToast('info', 'Generating PDF report...')}
-                className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0f1624] px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-slate-400 dark:hover:border-slate-500 whitespace-nowrap shrink-0"
-              >
-                <Download className="h-3.5 w-3.5" />
-                Export PDF
-              </a>
-            )}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setAssistantOpen(true)}
+              aria-label="Open AI Assistant drawer"
+              className="inline-flex items-center gap-1.5 rounded-md border border-neutral-300 dark:border-[#2e3442] bg-neutral-50 dark:bg-[#161920] px-3 py-1.5 text-xs font-medium text-neutral-800 dark:text-neutral-200 transition-colors hover:border-blue-500 whitespace-nowrap shrink-0"
+            >
+              <MessageSquare className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+              Ask AI
+            </button>
             <button
               type="button"
               onClick={() => setActiveNav('upload')}
-              className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
+              className="rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
             >
-              New Investigation
+              Upload logs
             </button>
           </div>
         </header>
 
-        {/* Main Content Viewport */}
-        <main className="mx-auto w-full max-w-[1340px] flex-1 p-6 space-y-6">
+        <main
+          id="workspace-main"
+          className="mx-auto w-full max-w-[1440px] flex-1 p-4 sm:p-6 space-y-5"
+        >
           {analyzing && progress && activeNav !== 'upload' && (
             <AnalysisProgressPanel progress={progress} />
           )}
 
-          {activeNav === 'overview' && (
-            <OverviewView
+          {activeNav === 'timeline' && (
+            <TimelineView
               investigation={activeInvestigation}
               history={history}
               samples={samples}
               loading={analyzing}
               bootstrapping={bootstrapping}
-              onNavigate={(tab) => setActiveNav(tab as NavSection)}
+              settings={settings}
+              selectedEventLine={selectedEventLine}
+              onSelectEventLine={setSelectedEventLine}
               onOpenExplorerWithLevel={handleOpenExplorerWithLevel}
+              onOpenExplorerAtLine={handleOpenExplorerAtLine}
               onOpenInvestigation={handleOpenInvestigation}
+              onUpdateStatus={handleUpdateStatus}
               onRunSample={(id) => handleRunSample(id)}
-              onInspectLine={handleInspectLine}
+              onNavigate={(tab) => setActiveNav(tab as NavSection)}
+              onAskAiAboutEvent={handleAskAiAboutEvent}
+            />
+          )}
+
+          {activeNav === 'explorer' && (
+            <LogExplorerView
+              investigation={activeInvestigation}
+              highlightedLine={highlightedLine}
+              initialLevelFilter={explorerLevelFilter}
+              settings={settings}
+              onClearHighlight={() => setHighlightedLine(null)}
+              onNavigateUpload={() => setActiveNav('upload')}
+              onAskAiAboutEvent={handleAskAiAboutEvent}
+            />
+          )}
+
+          {activeNav === 'root-cause' && (
+            <RootCauseView
+              investigation={activeInvestigation}
+              geminiConfigured={geminiConfigured}
+              reanalyzing={reanalyzing}
+              onReanalyze={handleReanalyze}
+              onUpdateStatus={handleUpdateStatus}
+              onInspectLine={handleInspectLineInTimeline}
+              onNavigateUpload={() => setActiveNav('upload')}
             />
           )}
 
@@ -758,40 +836,6 @@ export default function App() {
               onUploadFile={handleUploadFile}
               onAnalyzePaste={handleAnalyzePaste}
               onRunSample={handleRunSample}
-            />
-          )}
-
-          {activeNav === 'explorer' && (
-            <LogExplorerView
-              investigation={activeInvestigation}
-              highlightedLine={highlightedLine}
-              initialLevelFilter={explorerLevelFilter}
-              settings={settings}
-              onClearHighlight={() => setHighlightedLine(null)}
-              onNavigateUpload={() => setActiveNav('upload')}
-            />
-          )}
-
-          {activeNav === 'root-cause' && (
-            <RootCauseView
-              investigation={activeInvestigation}
-              geminiConfigured={geminiConfigured}
-              reanalyzing={reanalyzing}
-              onReanalyze={handleReanalyze}
-              onUpdateStatus={handleUpdateStatus}
-              onInspectLine={handleInspectLine}
-              onNavigateUpload={() => setActiveNav('upload')}
-            />
-          )}
-
-          {activeNav === 'assistant' && (
-            <AssistantView
-              investigation={activeInvestigation}
-              sending={chatSending}
-              chatError={chatError}
-              onSendQuestion={handleSendQuestion}
-              onInspectLine={handleInspectLine}
-              onNavigateUpload={() => setActiveNav('upload')}
             />
           )}
 
@@ -823,6 +867,20 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {/* Persistent Slide-Over AI Assistant Drawer */}
+      <AssistantDrawer
+        open={assistantOpen}
+        investigation={activeInvestigation}
+        sending={chatSending}
+        chatError={chatError}
+        draftPrompt={assistantDraft}
+        onClearDraft={() => setAssistantDraft(null)}
+        onClose={() => setAssistantOpen(false)}
+        onSendQuestion={handleSendQuestion}
+        onInspectLine={handleInspectLineInTimeline}
+        onNavigateUpload={() => setActiveNav('upload')}
+      />
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </div>

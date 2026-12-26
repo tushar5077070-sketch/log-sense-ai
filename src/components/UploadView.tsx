@@ -1,5 +1,5 @@
 import { useRef, useState, type DragEvent } from 'react';
-import { ArrowUpRight, FileText, FileUp, FolderSearch, ShieldCheck, Terminal, X } from 'lucide-react';
+import { ArrowUpRight, FileText, FileUp, FolderSearch, ShieldCheck, X } from 'lucide-react';
 import type { SampleLogMeta } from '../types/logsense';
 import { AnalysisProgressPanel, type PipelineProgressState } from './AnalysisProgressPanel';
 
@@ -98,51 +98,56 @@ export function UploadView({
   };
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
       {loading && progress && <AnalysisProgressPanel progress={progress} />}
 
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
-        <div className="xl:col-span-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-6 space-y-5 shadow-xs dark:shadow-none">
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
+        <div className="xl:col-span-2 rounded-lg border border-neutral-200 dark:border-[#262b36] bg-white dark:bg-[#161920] p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
-                New Investigation
-              </h2>
-              <p className="text-xs text-slate-600 dark:text-slate-400">
-                Upload <span className="font-mono text-slate-800 dark:text-slate-300">.log</span>,{' '}
-                <span className="font-mono text-slate-800 dark:text-slate-300">.txt</span>, or{' '}
-                <span className="font-mono text-slate-800 dark:text-slate-300">.csv</span> logs up to 15 MB. You will be taken directly to the Investigation Workspace once complete.
+              <h1 className="text-base font-semibold text-neutral-900 dark:text-white">
+                Upload application logs
+              </h1>
+              <p className="mt-0.5 text-xs text-neutral-600 dark:text-neutral-400">
+                Supports <span className="font-mono">.log</span>,{' '}
+                <span className="font-mono">.txt</span>, and{' '}
+                <span className="font-mono">.csv</span> files up to 15 MB. Opens the incident timeline automatically when done.
               </p>
             </div>
 
-            <div className="flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-[#090d16] p-1 border border-slate-200 dark:border-slate-800">
+            <div className="flex items-center gap-0.5 rounded-md bg-neutral-100 dark:bg-[#0f1115] p-0.5 border border-neutral-200 dark:border-[#262b36]">
               <button
                 type="button"
+                aria-pressed={inputTab === 'file'}
                 onClick={() => setInputTab('file')}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                className={`rounded px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   inputTab === 'file'
-                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    ? 'bg-white dark:bg-[#222732] text-neutral-900 dark:text-white shadow-xs'
+                    : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
                 }`}
               >
-                File Upload
+                File upload
               </button>
               <button
                 type="button"
+                aria-pressed={inputTab === 'paste'}
                 onClick={() => setInputTab('paste')}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                className={`rounded px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   inputTab === 'paste'
-                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    ? 'bg-white dark:bg-[#222732] text-neutral-900 dark:text-white shadow-xs'
+                    : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
                 }`}
               >
-                Paste Raw Logs
+                Paste logs
               </button>
             </div>
           </div>
 
           {localError && (
-            <div className="rounded-lg border border-red-500/40 bg-red-50 dark:bg-red-500/10 px-4 py-3 text-xs text-red-700 dark:text-red-300">
+            <div
+              role="alert"
+              className="rounded-md border border-red-500/40 bg-red-50 dark:bg-red-500/10 px-4 py-3 text-xs text-red-700 dark:text-red-300"
+            >
               {localError}
             </div>
           )}
@@ -156,32 +161,32 @@ export function UploadView({
                 }}
                 onDragLeave={() => setDragActive(false)}
                 onDrop={handleDrop}
-                className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-12 text-center transition-colors ${
+                className={`flex flex-col items-center justify-center rounded-lg border-2 border-dashed px-6 py-12 text-center transition-colors ${
                   dragActive
-                    ? 'border-blue-500 bg-blue-50 dark:bg-blue-500/10'
-                    : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0b111d] hover:border-slate-400 dark:hover:border-slate-500'
+                    ? 'border-blue-500 bg-blue-500/8'
+                    : 'border-neutral-300 dark:border-[#2e3442] bg-neutral-50 dark:bg-[#0f1115]'
                 }`}
               >
-                <FileUp className="h-9 w-9 text-blue-600 dark:text-blue-400" />
-                <p className="mt-3 text-sm font-medium text-slate-900 dark:text-white">
-                  Drag &amp; drop an application log file here
+                <FileUp className="h-8 w-8 text-blue-600 dark:text-blue-400" />
+                <p className="mt-3 text-sm font-medium text-neutral-900 dark:text-white">
+                  Drop a log file here
                 </p>
-                <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-                  Accepted formats: .log, .txt, .csv (JSON-lines, syslog, multi-line stack traces)
+                <p className="mt-1 text-xs text-neutral-600 dark:text-neutral-400">
+                  JSON-lines, syslog, CSV, and multi-line stack traces supported
                 </p>
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="mt-4 inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#151e30] px-4 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 transition-colors hover:border-blue-500"
+                  className="mt-4 inline-flex items-center gap-2 rounded-md border border-neutral-300 dark:border-[#2e3442] bg-white dark:bg-[#1b1f27] px-4 py-2 text-xs font-medium text-neutral-800 dark:text-neutral-100 transition-colors hover:border-blue-500"
                 >
                   <FolderSearch className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                  Browse Files
+                  Browse files
                 </button>
                 <input
                   ref={fileInputRef}
                   type="file"
                   accept=".log,.txt,.csv"
-                  className="hidden"
+                  className="sr-only"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
                     if (f) validateAndSelectFile(f);
@@ -190,15 +195,15 @@ export function UploadView({
               </div>
 
               {filePreview && (
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0b111d] p-4 space-y-3">
+                <div className="rounded-lg border border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#0f1115] p-4 space-y-3">
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2.5 min-w-0">
                       <FileText className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
                       <div className="min-w-0">
-                        <p className="truncate font-mono text-xs font-semibold text-slate-900 dark:text-white">
+                        <p className="truncate font-mono text-xs font-semibold text-neutral-900 dark:text-white">
                           {filePreview.name}
                         </p>
-                        <p className="font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-400">
+                        <p className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-neutral-400">
                           {filePreview.ext} · {(filePreview.sizeBytes / 1024).toFixed(1)} KB · ~
                           {filePreview.estimatedLines.toLocaleString()} lines
                         </p>
@@ -211,17 +216,17 @@ export function UploadView({
                         setFilePreview(null);
                       }}
                       aria-label="Clear selected file"
-                      className="rounded p-1 text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white"
+                      className="rounded p-1 text-neutral-500 hover:bg-neutral-200 dark:hover:bg-[#222732] hover:text-neutral-900 dark:hover:text-white"
                     >
                       <X className="h-4 w-4" />
                     </button>
                   </div>
 
                   {filePreview.sampleLines.length > 0 && (
-                    <div className="rounded-lg border border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#090d16] p-3 font-mono text-[11px] text-slate-700 dark:text-slate-300 space-y-1 overflow-x-auto">
+                    <div className="rounded-md border border-neutral-200 dark:border-[#222732] bg-white dark:bg-[#161920] p-3 font-mono text-[11px] text-neutral-700 dark:text-neutral-300 space-y-1 overflow-x-auto">
                       {filePreview.sampleLines.map((line, i) => (
                         <div key={i} className="truncate">
-                          <span className="mr-2 text-slate-400 dark:text-slate-600 select-none">
+                          <span className="mr-2 text-neutral-400 dark:text-neutral-500 select-none">
                             {i + 1}
                           </span>
                           {line}
@@ -233,44 +238,52 @@ export function UploadView({
               )}
 
               <div className="flex flex-wrap items-center justify-between gap-4">
-                <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                <span className="inline-flex items-center gap-1.5 text-xs text-neutral-600 dark:text-neutral-400">
                   <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                  <span>Automatic secret redaction &amp; prompt-injection isolation enabled</span>
-                </div>
+                  Secret redaction enabled automatically
+                </span>
                 <button
                   type="button"
                   disabled={!selectedFile || loading}
                   onClick={() => selectedFile && onUploadFile(selectedFile, analysisMode)}
-                  className="rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+                  className="rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
                 >
-                  {loading ? 'Analyzing Logs...' : 'Start Investigation'}
+                  {loading ? 'Analyzing...' : 'Start investigation'}
                 </button>
               </div>
             </div>
           ) : (
             <div className="space-y-4">
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Log Source Label
+                <label
+                  htmlFor="paste-file-name"
+                  className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1.5"
+                >
+                  Log source label
                 </label>
                 <input
+                  id="paste-file-name"
                   type="text"
                   value={pasteFileName}
                   onChange={(e) => setPasteFileName(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0b111d] px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none"
+                  className="w-full rounded-md border border-neutral-300 dark:border-[#2e3442] bg-neutral-50 dark:bg-[#0f1115] px-3 py-2 font-mono text-xs text-neutral-900 dark:text-neutral-100"
                   placeholder="api-server.log"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Raw Log Output
+                <label
+                  htmlFor="paste-log-content"
+                  className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1.5"
+                >
+                  Raw log output
                 </label>
                 <textarea
+                  id="paste-log-content"
                   rows={10}
                   value={pasteContent}
                   onChange={(e) => setPasteContent(e.target.value)}
                   placeholder="2026-12-21T09:14:20Z ERROR [order-service] ConnectionAcquireTimeoutError..."
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0b111d] p-3 font-mono text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none"
+                  className="w-full rounded-md border border-neutral-300 dark:border-[#2e3442] bg-neutral-50 dark:bg-[#0f1115] p-3 font-mono text-xs text-neutral-900 dark:text-neutral-100"
                 />
               </div>
               <div className="flex justify-end">
@@ -284,129 +297,120 @@ export function UploadView({
                       analysisMode
                     )
                   }
-                  className="rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+                  className="rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
                 >
-                  {loading ? 'Analyzing Logs...' : 'Analyze Pasted Logs'}
+                  {loading ? 'Analyzing...' : 'Analyze pasted logs'}
                 </button>
               </div>
             </div>
           )}
         </div>
 
-        {/* Analysis Engine Selection Panel */}
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-6 space-y-5 shadow-xs dark:shadow-none">
+        {/* Analysis Engine Selection */}
+        <div className="rounded-lg border border-neutral-200 dark:border-[#262b36] bg-white dark:bg-[#161920] p-5 space-y-4">
           <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-              Analysis Engine
-            </h3>
-            <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-              Choose how root cause reasoning is generated after local parsing and pattern clustering.
+            <h2 className="text-sm font-semibold text-neutral-900 dark:text-white">
+              Analysis engine
+            </h2>
+            <p className="mt-0.5 text-xs text-neutral-600 dark:text-neutral-400">
+              Select how root cause explanations are generated after parsing and clustering.
             </p>
           </div>
 
-          <div className="space-y-3">
+          <div className="space-y-2.5">
             <button
               type="button"
+              aria-pressed={analysisMode === 'auto'}
               onClick={() => setAnalysisMode('auto')}
-              className={`w-full rounded-lg border p-3.5 text-left transition-colors ${
+              className={`w-full rounded-md border p-3.5 text-left transition-colors ${
                 analysisMode === 'auto'
-                  ? 'border-blue-500 bg-blue-50 dark:bg-gradient-to-br dark:from-blue-500/15 dark:to-purple-500/10'
-                  : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0b111d] hover:border-slate-300 dark:hover:border-slate-700'
+                  ? 'border-blue-500 bg-blue-500/8'
+                  : 'border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#0f1115] hover:border-neutral-400'
               }`}
             >
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-900 dark:text-white">
-                  Google Gemini AI + ML Correlation
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-neutral-900 dark:text-white">
+                  Gemini AI + ML correlation
                 </span>
                 <span className="text-[11px] font-mono text-blue-600 dark:text-blue-400">
-                  {geminiConfigured ? 'Ready' : 'Key Required'}
+                  {geminiConfigured ? 'Ready' : 'Fallback'}
                 </span>
               </div>
-              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-                Uses Gemini Interactions API to correlate observations, distinguish hypotheses, and generate debugging recommendations.
+              <p className="mt-1 text-xs text-neutral-600 dark:text-neutral-400">
+                Synthesizes evidence, observations, and debugging guidance with Gemini.
               </p>
             </button>
 
             <button
               type="button"
+              aria-pressed={analysisMode === 'local'}
               onClick={() => setAnalysisMode('local')}
-              className={`w-full rounded-lg border p-3.5 text-left transition-colors ${
+              className={`w-full rounded-md border p-3.5 text-left transition-colors ${
                 analysisMode === 'local'
-                  ? 'border-purple-500 bg-purple-50 dark:bg-purple-500/10'
-                  : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0b111d] hover:border-slate-300 dark:hover:border-slate-700'
+                  ? 'border-blue-500 bg-blue-500/8'
+                  : 'border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#0f1115] hover:border-neutral-400'
               }`}
             >
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-900 dark:text-white">
-                  Local Rule-Based Mode
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-neutral-900 dark:text-white">
+                  Local rule-based mode
                 </span>
-                <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                <span className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
                   Offline
                 </span>
               </div>
-              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-                Runs deterministic signature rules, TF-IDF clustering, and Z-score anomaly detection without external API calls.
+              <p className="mt-1 text-xs text-neutral-600 dark:text-neutral-400">
+                Deterministic signature matching, TF-IDF clustering, and Z-score spikes.
               </p>
             </button>
-          </div>
-
-          <div className="border-t border-slate-200 dark:border-slate-800 pt-4 text-xs text-slate-600 dark:text-slate-400 space-y-1.5">
-            <p className="font-medium text-slate-900 dark:text-slate-200">Pipeline Stages</p>
-            <p>1. Format validation &amp; credential scrubbing</p>
-            <p>2. Regex / CSV / JSON-lines normalization</p>
-            <p>3. TF-IDF clustering &amp; Z-score spike detection</p>
-            <p>4. Causality map correlation &amp; RCA</p>
           </div>
         </div>
       </div>
 
-      {/* 6 Sample Scenarios */}
-      <div className="space-y-4">
-        <div className="flex items-center gap-2">
-          <Terminal className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-          <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-            Sample Log Demonstrations
-          </h3>
-        </div>
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+      {/* Sample Logs */}
+      <section className="space-y-3">
+        <h2 className="text-sm font-semibold text-neutral-900 dark:text-white">
+          Sample log scenarios
+        </h2>
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
           {samples.map((sample) => (
             <div
               key={sample.id}
-              className="flex flex-col justify-between rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-5 transition-colors hover:border-slate-300 dark:hover:border-slate-700 shadow-xs dark:shadow-none"
+              className="flex flex-col justify-between rounded-lg border border-neutral-200 dark:border-[#262b36] bg-white dark:bg-[#161920] p-4"
             >
-              <div className="space-y-2">
-                <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400">
                   <span className="font-medium text-blue-600 dark:text-blue-400">
                     {sample.category}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums">{sample.lineCount} lines</span>
                 </div>
-                <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
+                <h3 className="text-sm font-semibold text-neutral-900 dark:text-white">
                   {sample.title}
-                </h4>
-                <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                </h3>
+                <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-400">
                   {sample.description}
                 </p>
               </div>
-              <div className="mt-4 flex items-center justify-between border-t border-slate-200 dark:border-slate-800/80 pt-3">
-                <span className="truncate font-mono text-[11px] text-slate-500 max-w-[170px]">
+              <div className="mt-3.5 flex items-center justify-between border-t border-neutral-200 dark:border-[#222732] pt-2.5">
+                <span className="truncate font-mono text-[11px] text-neutral-500 max-w-[170px]">
                   {sample.fileName}
                 </span>
                 <button
                   type="button"
                   disabled={loading}
                   onClick={() => onRunSample(sample.id, analysisMode)}
-                  className="inline-flex items-center gap-1 rounded-md bg-slate-900 dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-blue-600 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1 rounded-md border border-neutral-300 dark:border-[#2e3442] bg-neutral-50 dark:bg-[#1b1f27] px-2.5 py-1 text-xs font-medium text-neutral-800 dark:text-neutral-100 transition-colors hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
-                  Load &amp; Analyze
+                  Analyze
                   <ArrowUpRight className="h-3.5 w-3.5" />
                 </button>
               </div>
             </div>
           ))}
         </div>
-      </div>
+      </section>
     </div>
   );
 }
