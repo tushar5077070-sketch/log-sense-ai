@@ -19,7 +19,11 @@ import {
   summarizeDuplicates,
 } from '../server/modules/patternDetector.ts';
 import { buildInvestigationPdfBuffer } from '../server/modules/reportGenerator.ts';
-import { runLocalRuleBasedAnalysis } from '../server/modules/rootCauseEngine.ts';
+import {
+  buildEvidenceDossier,
+  runLocalRuleBasedAnalysis,
+  verifyAndGroundReport,
+} from '../server/modules/rootCauseEngine.ts';
 import { redactLines, sanitizeForPromptEvidence } from '../server/modules/secretRedactor.ts';
 import type { InvestigationRecord } from '../src/types/logsense.ts';
 
@@ -424,4 +428,182 @@ test('SQLite persistence prioritizes critical/error entries during compaction an
     const removed = deleteInvestigation(testId);
     assert.equal(removed, true);
   }
+});
+
+test('verifyAndGroundReport drops fabricated lines, overwrites hallucinated excerpts, sorts sequence, and caps overconfidence', () => {
+  const raw = [
+    '2026-06-01T10:00:05Z ERROR [payments] Charge failed for order=900 error_code=CARD_ERR',
+    '2026-06-01T10:00:01Z WARNING [gateway] Retry latency rising ms=1200',
+    '2026-06-01T10:00:10Z CRITICAL [payments] Payment gateway unreachable password=TopSecretValue',
+  ].join('\n');
+  const parsed = parseLogContent(raw, 'grounding.log');
+  const { summary } = analyzeLogMetrics(
+    parsed.entries,
+    parsed.totalRawLines,
+    parsed.malformedLineCount,
+    { formatDetection: parsed.formatDetection }
+  );
+
+  const report = verifyAndGroundReport(
+    {
+      diagnosisStatus: 'confirmed',
+      executiveSummary: 'Payment outage observed.',
+      probableRootCause: 'Gateway timeout.',
+      triggerEvent: 'L2 warning.',
+      relatedErrors: ['CARD_ERR'],
+      confirmedObservations: ['L1 failed'],
+      hypotheses: ['Timeout cascade'],
+      alternativeCauses: ['DNS outage'],
+      confidence: { level: 'High', score: 99, rationale: 'Model claimed certainty.' },
+      supportingEvidence: [
+        {
+          lineNumber: 999,
+          timestamp: '2099-01-01T00:00:00Z',
+          level: 'FATAL',
+          service: 'fake-svc',
+          excerpt: 'INVENTED LINE',
+          relevance: 'Should be dropped',
+        },
+        {
+          lineNumber: 3,
+          timestamp: '1999-01-01T00:00:00Z',
+          level: 'INFO',
+          service: 'wrong-svc',
+          excerpt: 'HALLUCINATED TEXT',
+          relevance: 'Should be overwritten with real source line 3',
+        },
+      ],
+      chronologicalSequence: [
+        {
+          lineNumber: 1,
+          timestamp: 'WRONG',
+          level: 'INFO',
+          service: 'wrong',
+          event: 'Charge failed',
+          causalLink: 'Follows gateway latency warning',
+          relationshipType: 'hypothesis',
+        },
+        {
+          lineNumber: 2,
+          timestamp: 'WRONG',
+          level: 'INFO',
+          service: 'wrong',
+          event: 'Latency rising',
+          causalLink: 'Earliest warning signal',
+          relationshipType: 'hypothesis',
+        },
+        {
+          lineNumber: 777,
+          timestamp: 'FAKE',
+          level: 'ERROR',
+          service: 'ghost',
+          event: 'Nonexistent event',
+          causalLink: 'Must be dropped',
+          relationshipType: 'observed',
+        },
+      ],
+      recommendations: [],
+    },
+    parsed.entries,
+    summary,
+    { mode: 'gemini', modelName: 'test-model' }
+  );
+
+  // Non-existent line 999 dropped; line 3 overwritten verbatim & redacted
+  assert.equal(report.supportingEvidence.length, 1);
+  assert.equal(report.supportingEvidence[0].lineNumber, 3);
+  assert.equal(report.supportingEvidence[0].level, 'CRITICAL');
+  assert.equal(report.supportingEvidence[0].service, 'payments');
+  assert.equal(report.supportingEvidence[0].timestamp, '2026-06-01T10:00:10.000Z');
+  assert.equal(report.supportingEvidence[0].excerpt.includes('HALLUCINATED'), false);
+  assert.equal(report.supportingEvidence[0].excerpt.includes('TopSecretValue'), false);
+
+  // Non-existent line 777 dropped; sequence sorted chronologically (L2 @ :01 before L1 @ :05)
+  assert.equal(report.chronologicalSequence?.length, 2);
+  assert.equal(report.chronologicalSequence?.[0].lineNumber, 2);
+  assert.equal(report.chronologicalSequence?.[1].lineNumber, 1);
+
+  // Downgraded from 'confirmed' due to insufficient evidence (<2 verified lines) & score capped <= 95
+  assert.equal(report.diagnosisStatus, 'probable');
+  assert.ok(report.confidence.score <= 95);
+  assert.ok(report.uncertaintyNote && report.uncertaintyNote.length > 0);
+
+  // When ALL cited lines are fabricated on failing logs, diagnosisStatus must be 'inconclusive' and capped <= 45
+  const emptyVerified = verifyAndGroundReport(
+    {
+      diagnosisStatus: 'confirmed',
+      executiveSummary: 'Test',
+      probableRootCause: 'Test',
+      confidence: { level: 'High', score: 90, rationale: 'Claimed' },
+      supportingEvidence: [
+        { lineNumber: 404, timestamp: 'x', level: 'ERROR', excerpt: 'fake', relevance: 'fake' },
+      ],
+      recommendations: [],
+    },
+    parsed.entries,
+    summary,
+    { mode: 'gemini', modelName: 'test-model' }
+  );
+  assert.equal(emptyVerified.supportingEvidence.length, 0);
+  assert.equal(emptyVerified.diagnosisStatus, 'inconclusive');
+  assert.ok(emptyVerified.confidence.score <= 45);
+});
+
+test('runLocalRuleBasedAnalysis emits all 10 evidence-based sections and flags missing metadata honestly', () => {
+  const raw = [
+    'Plain unstructured error line with database connection refused',
+    'Another unstructured critical crash without metadata',
+  ].join('\n');
+  const parsed = parseLogContent(raw, 'sparse.txt');
+  const clusters = clusterErrorPatterns(parsed.entries);
+  const { summary, timeSeries } = analyzeLogMetrics(
+    parsed.entries,
+    parsed.totalRawLines,
+    parsed.malformedLineCount,
+    { formatDetection: parsed.formatDetection, duplicateSummary: summarizeDuplicates(parsed.entries, clusters) }
+  );
+  const anomalies = detectFrequencyAnomalies(timeSeries, parsed.entries);
+  const chains = buildCorrelationChains(parsed.entries);
+  const report = runLocalRuleBasedAnalysis(parsed.entries, summary, clusters, anomalies, chains);
+
+  const validLines = new Set(parsed.entries.map((e) => e.lineNumber));
+  assert.ok(report.diagnosisStatus === 'probable' || report.diagnosisStatus === 'inconclusive');
+  assert.ok(report.executiveSummary.length > 0);
+  assert.ok(report.probableRootCause.length > 0);
+  assert.ok(report.alternativeCauses.length > 0);
+  assert.ok(report.supportingEvidence.every((ev) => validLines.has(ev.lineNumber)));
+  assert.ok(report.chronologicalSequence && report.chronologicalSequence.every((s) => validLines.has(s.lineNumber)));
+  assert.ok(report.potentialImpact && report.potentialImpact.observedVsInferred.length > 0);
+  assert.ok(report.debuggingSteps && report.debuggingSteps.length > 0);
+  assert.ok(report.recommendations.length > 0);
+  assert.ok(report.missingInformation && report.missingInformation.some((g) => /timestamp/i.test(g)));
+  assert.ok(report.missingInformation?.some((g) => /service/i.test(g)));
+  assert.ok(report.missingInformation?.some((g) => /stack trace/i.test(g)));
+  assert.ok(report.uncertaintyNote && /timestamp|service/i.test(report.uncertaintyNote));
+});
+
+test('buildEvidenceDossier enriches dossier with trace-ID correlations, error codes, and format quality stats', () => {
+  const jsonl = [
+    JSON.stringify({ timestamp: '2026-07-01T01:00:00Z', level: 'INFO', service: 'edge', traceId: 'tr-alpha-01', message: 'Incoming checkout' }),
+    JSON.stringify({ timestamp: '2026-07-01T01:00:01Z', level: 'WARNING', service: 'orders', traceId: 'tr-alpha-01', message: 'Retrying DB lock' }),
+    JSON.stringify({ timestamp: '2026-07-01T01:00:02Z', level: 'ERROR', service: 'orders', traceId: 'tr-alpha-01', error: { code: '40P01', message: 'Deadlock detected' } }),
+  ].join('\n');
+  const parsed = parseLogContent(jsonl, 'trace.jsonl');
+  const clusters = clusterErrorPatterns(parsed.entries);
+  const { summary, timeSeries } = analyzeLogMetrics(
+    parsed.entries,
+    parsed.totalRawLines,
+    parsed.malformedLineCount,
+    { formatDetection: parsed.formatDetection, duplicateSummary: summarizeDuplicates(parsed.entries, clusters) }
+  );
+  const anomalies = detectFrequencyAnomalies(timeSeries, parsed.entries);
+  const chains = buildCorrelationChains(parsed.entries);
+  const dossier = buildEvidenceDossier('trace.jsonl', parsed.entries, summary, clusters, anomalies, chains);
+
+  assert.match(dossier.summaryText, /JSON Lines/i);
+  assert.match(dossier.summaryText, /40P01/);
+  assert.match(dossier.traceCorrelationsText, /tr-alpha-01/);
+  assert.ok(dossier.validLineNumbers.has(1));
+  assert.ok(dossier.validLineNumbers.has(2));
+  assert.ok(dossier.validLineNumbers.has(3));
 });

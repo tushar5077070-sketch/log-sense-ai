@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ChevronDown,
   ChevronRight,
+  HelpCircle,
   MessageSquare,
   RefreshCw,
   Send,
@@ -225,10 +226,39 @@ export function RootCauseView({
       {/* Probable Root Cause */}
       <CollapsibleSection
         title={rca.probableRootCause}
-        subtitle={`Confidence ${rca.confidence.score}% (${rca.confidence.level}) · ${anomalyList.length} anomaly spike(s) · ${correlationChains.length} correlation chain(s)`}
+        subtitle={`Diagnosis: ${(rca.diagnosisStatus ?? 'probable').toUpperCase()} · Confidence ${rca.confidence.score}% (${rca.confidence.level}) · ${anomalyList.length} anomaly spike(s) · ${correlationChains.length} correlation chain(s)`}
         defaultOpen
+        headerAction={
+          <span
+            className={`font-mono text-[11px] font-medium px-2 py-0.5 rounded border ${
+              rca.diagnosisStatus === 'confirmed'
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                : rca.diagnosisStatus === 'inconclusive'
+                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                  : 'border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300'
+            }`}
+          >
+            {rca.diagnosisStatus === 'confirmed'
+              ? 'Confirmed'
+              : rca.diagnosisStatus === 'inconclusive'
+                ? 'Inconclusive'
+                : 'Probable hypothesis'}
+          </span>
+        }
       >
         <div className="space-y-5">
+          {rca.uncertaintyNote && (
+            <div className="flex items-start gap-2 rounded-md border border-[#e3e7ed] dark:border-[#2a3345] bg-[#f5f6f8] dark:bg-[#0d1118] px-3.5 py-2.5 text-xs text-neutral-700 dark:text-[#c7d0e0]">
+              <HelpCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>
+                <strong className="font-medium text-neutral-900 dark:text-white mr-1">
+                  Uncertainty note:
+                </strong>
+                {rca.uncertaintyNote}
+              </span>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
             <div className="lg:col-span-2 space-y-3">
               <p className="text-sm leading-relaxed text-neutral-700 dark:text-[#c7d0e0]">
@@ -248,6 +278,45 @@ export function RootCauseView({
                   onNotify={onNotify}
                 />
               </div>
+
+              {rca.potentialImpact && (
+                <div className="rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f5f6f8] dark:bg-[#0a0c10] p-3.5 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold text-neutral-900 dark:text-[#e6eaf2]">
+                      Potential application impact
+                    </h3>
+                    <span className="font-mono text-[11px] text-neutral-600 dark:text-[#94a0b8]">
+                      Severity:{' '}
+                      <strong
+                        className={
+                          rca.potentialImpact.severity === 'Critical'
+                            ? 'text-red-600 dark:text-red-400'
+                            : rca.potentialImpact.severity === 'High'
+                              ? 'text-orange-600 dark:text-orange-400'
+                              : rca.potentialImpact.severity === 'Medium'
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-neutral-700 dark:text-[#c7d0e0]'
+                        }
+                      >
+                        {rca.potentialImpact.severity}
+                      </strong>
+                    </span>
+                  </div>
+                  <p className="text-xs text-neutral-700 dark:text-[#c7d0e0]">
+                    {rca.potentialImpact.summary}
+                  </p>
+                  {rca.potentialImpact.userFacingEffects.length > 0 && (
+                    <ul className="space-y-1 text-xs text-neutral-600 dark:text-[#94a0b8]">
+                      {rca.potentialImpact.userFacingEffects.map((effect, i) => (
+                        <li key={i}>• {effect}</li>
+                      ))}
+                    </ul>
+                  )}
+                  <p className="text-[11px] text-neutral-500 dark:text-[#7a869e] border-t border-[#e3e7ed] dark:border-[#1e2430] pt-2">
+                    {rca.potentialImpact.observedVsInferred}
+                  </p>
+                </div>
+              )}
             </div>
 
             <div className="rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f5f6f8] dark:bg-[#0a0c10] p-4 space-y-3">
@@ -263,11 +332,23 @@ export function RootCauseView({
               {rca.alternativeCauses.length > 0 && (
                 <div className="border-t border-[#e3e7ed] dark:border-[#1e2430] pt-3">
                   <p className="text-xs font-medium text-neutral-900 dark:text-[#e6eaf2]">
-                    Alternative causes
+                    Alternative possible causes
                   </p>
                   <ul className="mt-1 space-y-1 text-xs text-neutral-600 dark:text-[#94a0b8]">
                     {rca.alternativeCauses.map((alt, i) => (
                       <li key={i}>• {alt}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {rca.relatedErrors.length > 0 && (
+                <div className="border-t border-[#e3e7ed] dark:border-[#1e2430] pt-3">
+                  <p className="text-xs font-medium text-neutral-900 dark:text-[#e6eaf2]">
+                    Related error patterns
+                  </p>
+                  <ul className="mt-1 space-y-1 font-mono text-[11px] text-neutral-600 dark:text-[#94a0b8] break-words">
+                    {rca.relatedErrors.map((errItem, i) => (
+                      <li key={i}>• {errItem}</li>
                     ))}
                   </ul>
                 </div>
@@ -278,7 +359,7 @@ export function RootCauseView({
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-5">
             <div className="space-y-2">
               <h3 className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                Confirmed observations
+                Confirmed observations (direct log facts)
               </h3>
               <ul className="space-y-2 text-xs leading-relaxed text-neutral-700 dark:text-[#c7d0e0]">
                 {rca.confirmedObservations.map((obs, idx) => (
@@ -294,7 +375,7 @@ export function RootCauseView({
 
             <div className="space-y-2">
               <h3 className="text-xs font-semibold text-blue-700 dark:text-blue-400">
-                Reasoned hypotheses
+                Reasoned hypotheses (inferred)
               </h3>
               <ul className="space-y-2 text-xs leading-relaxed text-neutral-700 dark:text-[#c7d0e0]">
                 {rca.hypotheses.map((hyp, idx) => (
@@ -312,12 +393,12 @@ export function RootCauseView({
           {/* Supporting Log Evidence */}
           <div className="space-y-2.5 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-5">
             <h3 className="text-xs font-semibold text-neutral-900 dark:text-[#e6eaf2]">
-              Supporting log evidence
+              Supporting log evidence (verified against source lines)
             </h3>
             <div className="divide-y divide-[#e3e7ed] dark:divide-[#1e2430] rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f5f6f8] dark:bg-[#0a0c10]">
               {rca.supportingEvidence.length === 0 ? (
                 <p className="p-4 text-xs text-neutral-500 dark:text-[#8693ab]">
-                  No specific log lines cited.
+                  No specific log lines verified for this investigation.
                 </p>
               ) : (
                 rca.supportingEvidence.map((ev, idx) => {
@@ -336,10 +417,26 @@ export function RootCauseView({
                           </span>
                           <span className="text-neutral-400 dark:text-[#2f3747]">·</span>
                           <span className={meta.textClass}>{ev.level}</span>
+                          {ev.service && (
+                            <>
+                              <span className="text-neutral-400 dark:text-[#2f3747]">·</span>
+                              <span className="text-neutral-700 dark:text-[#c7d0e0]">
+                                {ev.service}
+                              </span>
+                            </>
+                          )}
                           <span className="text-neutral-400 dark:text-[#2f3747]">·</span>
                           <span className="text-neutral-500 dark:text-[#8693ab] tabular-nums">
                             {ev.timestamp}
                           </span>
+                          {ev.sourceFormat && (
+                            <>
+                              <span className="text-neutral-400 dark:text-[#2f3747]">·</span>
+                              <span className="text-neutral-500 dark:text-[#7a869e]">
+                                {ev.sourceFormat}
+                              </span>
+                            </>
+                          )}
                         </div>
                         <p className="font-mono text-xs text-neutral-800 dark:text-[#e6eaf2] break-words">
                           {ev.excerpt}
@@ -372,6 +469,82 @@ export function RootCauseView({
               )}
             </div>
           </div>
+
+          {/* Chronological Sequence of Events */}
+          {rca.chronologicalSequence && rca.chronologicalSequence.length > 0 && (
+            <div className="space-y-2.5 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-5">
+              <h3 className="text-xs font-semibold text-neutral-900 dark:text-[#e6eaf2]">
+                Chronological sequence &amp; causal links
+              </h3>
+              <ol className="space-y-2 rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f5f6f8] dark:bg-[#0a0c10] p-3.5">
+                {rca.chronologicalSequence.map((step, idx) => {
+                  const meta =
+                    SEVERITY_META[step.level as keyof typeof SEVERITY_META] ??
+                    SEVERITY_META.UNKNOWN;
+                  return (
+                    <li
+                      key={`${step.lineNumber}-${idx}`}
+                      className="flex flex-wrap items-start justify-between gap-3 border-b border-[#e3e7ed] dark:border-[#1e2430] pb-2.5 last:border-none last:pb-0"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+                          <span className="text-neutral-500 dark:text-[#7a869e]">
+                            {idx + 1}.
+                          </span>
+                          <span className="font-semibold text-blue-600 dark:text-blue-400">
+                            L{step.lineNumber}
+                          </span>
+                          <span className={meta.textClass}>{step.level}</span>
+                          <span className="text-neutral-700 dark:text-[#c7d0e0]">
+                            {step.service}
+                          </span>
+                          <span className="text-neutral-500 dark:text-[#8693ab] tabular-nums">
+                            {step.timestamp}
+                          </span>
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                              step.relationshipType === 'observed'
+                                ? 'border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
+                                : 'border-blue-500/35 text-blue-700 dark:text-blue-300'
+                            }`}
+                          >
+                            {step.relationshipType === 'observed' ? 'Observed link' : 'Hypothesis'}
+                          </span>
+                        </div>
+                        <p className="font-mono text-xs text-neutral-800 dark:text-[#e6eaf2] break-words">
+                          {step.event}
+                        </p>
+                        <p className="text-xs text-neutral-600 dark:text-[#94a0b8]">
+                          {step.causalLink}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onInspectLine(step.lineNumber)}
+                        className="rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#161a23] px-2.5 py-1 font-mono text-xs text-neutral-800 dark:text-[#e6eaf2] transition-colors hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 whitespace-nowrap shrink-0"
+                      >
+                        Inspect L{step.lineNumber}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ol>
+            </div>
+          )}
+
+          {/* Missing Information Required to Confirm Diagnosis */}
+          {rca.missingInformation && rca.missingInformation.length > 0 && (
+            <div className="space-y-2 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-5">
+              <h3 className="text-xs font-semibold text-amber-700 dark:text-amber-400">
+                Missing information required to confirm diagnosis
+              </h3>
+              <ul className="space-y-1.5 rounded-md border border-amber-500/25 bg-amber-500/5 p-3.5 text-xs leading-relaxed text-neutral-700 dark:text-[#c7d0e0]">
+                {rca.missingInformation.map((gap, i) => (
+                  <li key={i}>• {gap}</li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
       </CollapsibleSection>
 
@@ -650,10 +823,31 @@ export function RootCauseView({
       {/* Recommendations */}
       <CollapsibleSection
         title="Debugging steps and recommendations"
-        subtitle="Advisory engineering actions grounded in the identified failure pattern."
+        subtitle="Prioritized, log-specific verification steps and remediation guidance."
         defaultOpen
       >
         <div className="space-y-4">
+          {rca.debuggingSteps && rca.debuggingSteps.length > 0 && (
+            <div className="rounded-md border border-blue-500/25 bg-blue-500/5 p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-blue-700 dark:text-blue-300">
+                  Recommended debugging steps
+                </h3>
+                <CopyButton
+                  text={rca.debuggingSteps.map((s, i) => `${i + 1}. ${s}`).join('\n')}
+                  label="Copy steps"
+                  successMessage="Debugging steps copied"
+                  onNotify={onNotify}
+                />
+              </div>
+              <ol className="space-y-1 text-xs text-neutral-800 dark:text-[#e6eaf2] list-decimal list-inside">
+                {rca.debuggingSteps.map((step, i) => (
+                  <li key={i}>{step}</li>
+                ))}
+              </ol>
+            </div>
+          )}
+
           {rca.recommendations.map((rec, idx) => (
             <div
               key={idx}

@@ -143,10 +143,32 @@ export interface CorrelationChain {
   summary: string;
 }
 
+export type DiagnosisStatus = 'confirmed' | 'probable' | 'inconclusive';
+
+export interface ChronologicalEventItem {
+  lineNumber: number;
+  timestamp: string;
+  level: string;
+  service: string;
+  event: string;
+  causalLink: string;
+  relationshipType: 'observed' | 'hypothesis';
+}
+
+export interface PotentialImpactSummary {
+  severity: 'Critical' | 'High' | 'Medium' | 'Low' | 'Unknown';
+  summary: string;
+  affectedServices: string[];
+  userFacingEffects: string[];
+  observedVsInferred: string;
+}
+
 export interface SupportingEvidenceItem {
   lineNumber: number;
   timestamp: string;
   level: string;
+  service?: string;
+  sourceFormat?: string;
   excerpt: string;
   relevance: string;
 }
@@ -164,6 +186,8 @@ export interface RootCauseReport {
   modelName: string;
   generatedAt: string;
   notice?: string;
+  diagnosisStatus?: DiagnosisStatus;
+  uncertaintyNote?: string;
   executiveSummary: string;
   relatedErrors: string[];
   triggerEvent: string;
@@ -171,7 +195,11 @@ export interface RootCauseReport {
   confirmedObservations: string[];
   hypotheses: string[];
   supportingEvidence: SupportingEvidenceItem[];
+  chronologicalSequence?: ChronologicalEventItem[];
+  potentialImpact?: PotentialImpactSummary;
+  debuggingSteps?: string[];
   alternativeCauses: string[];
+  missingInformation?: string[];
   confidence: {
     level: 'High' | 'Medium' | 'Low';
     score: number;

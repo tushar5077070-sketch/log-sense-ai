@@ -131,16 +131,53 @@ export function ReportsView({
         </div>
 
         <div className="space-y-1.5">
-          <h4 className="font-display text-sm font-semibold text-neutral-900 dark:text-white">
-            Probable root cause
-          </h4>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="font-display text-sm font-semibold text-neutral-900 dark:text-white">
+              Probable root cause
+            </h4>
+            <span className="font-mono text-[11px] text-neutral-600 dark:text-[#94a0b8]">
+              Diagnosis: {(rca.diagnosisStatus ?? 'probable').toUpperCase()}
+            </span>
+          </div>
           <p className="text-sm text-neutral-800 dark:text-[#e6eaf2]">
             {rca.probableRootCause}
           </p>
           <p className="text-xs leading-relaxed text-neutral-600 dark:text-[#94a0b8]">
             {rca.executiveSummary}
           </p>
+          {rca.uncertaintyNote && (
+            <p className="text-[11px] text-amber-700 dark:text-amber-300">
+              {rca.uncertaintyNote}
+            </p>
+          )}
         </div>
+
+        {rca.potentialImpact && (
+          <div className="space-y-1 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-4">
+            <h4 className="font-display text-sm font-semibold text-neutral-900 dark:text-white">
+              Potential impact ({rca.potentialImpact.severity})
+            </h4>
+            <p className="text-xs text-neutral-700 dark:text-[#c7d0e0]">
+              {rca.potentialImpact.summary}
+            </p>
+            <p className="text-[11px] text-neutral-500 dark:text-[#7a869e]">
+              {rca.potentialImpact.observedVsInferred}
+            </p>
+          </div>
+        )}
+
+        {rca.missingInformation && rca.missingInformation.length > 0 && (
+          <div className="space-y-1.5 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-4">
+            <h4 className="font-display text-sm font-semibold text-amber-700 dark:text-amber-400">
+              Missing information required to confirm
+            </h4>
+            <ul className="space-y-1 text-xs text-neutral-700 dark:text-[#c7d0e0]">
+              {rca.missingInformation.slice(0, 5).map((gap, i) => (
+                <li key={i}>• {gap}</li>
+              ))}
+            </ul>
+          </div>
+        )}
 
         {causalityGraph && causalityGraph.nodes.length > 0 && (
           <div className="space-y-1.5">

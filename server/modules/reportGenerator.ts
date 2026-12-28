@@ -158,8 +158,38 @@ export function buildInvestigationPdfBuffer(
 
     doc
       .font('Helvetica-Bold')
-      .text(`Confidence Assessment: ${report.confidence.level} (${report.confidence.score}%)`);
+      .text(
+        `Diagnosis Status: ${(report.diagnosisStatus ?? 'probable').toUpperCase()} | Confidence: ${report.confidence.level} (${report.confidence.score}%)`
+      );
     doc.font('Helvetica').text(report.confidence.rationale);
+    if (report.uncertaintyNote) {
+      doc.moveDown(0.2);
+      doc
+        .font('Helvetica-Oblique')
+        .fillColor('#92400E')
+        .text(`Uncertainty Note: ${report.uncertaintyNote}`)
+        .fillColor('#1E293B')
+        .font('Helvetica');
+    }
+
+    if (report.potentialImpact) {
+      doc.moveDown(0.4);
+      doc
+        .font('Helvetica-Bold')
+        .text(`Potential Impact (${report.potentialImpact.severity}):`);
+      doc.font('Helvetica').text(report.potentialImpact.summary);
+      report.potentialImpact.userFacingEffects.forEach((effect) =>
+        doc.text(`• ${effect}`)
+      );
+      doc
+        .font('Helvetica-Oblique')
+        .fontSize(9)
+        .fillColor('#475569')
+        .text(report.potentialImpact.observedVsInferred)
+        .font('Helvetica')
+        .fontSize(10)
+        .fillColor('#1E293B');
+    }
 
     doc.moveDown(0.4);
     doc.font('Helvetica-Bold').text('Confirmed Observations (Direct Log Facts):');
@@ -171,6 +201,13 @@ export function buildInvestigationPdfBuffer(
     doc.font('Helvetica');
     report.hypotheses.forEach((hyp) => doc.text(`• ${hyp}`));
 
+    if (report.relatedErrors.length > 0) {
+      doc.moveDown(0.4);
+      doc.font('Helvetica-Bold').text('Related Error Patterns:');
+      doc.font('Helvetica');
+      report.relatedErrors.forEach((re) => doc.text(`• ${re}`));
+    }
+
     if (report.alternativeCauses.length > 0) {
       doc.moveDown(0.4);
       doc.font('Helvetica-Bold').text('Alternative Possible Causes:');
@@ -179,16 +216,18 @@ export function buildInvestigationPdfBuffer(
     }
 
     // 5. Supporting Log Evidence
-    addSectionHeading('5. Supporting Log Evidence');
+    addSectionHeading('5. Supporting Log Evidence (Verified)');
     if (report.supportingEvidence.length === 0) {
-      doc.text('No specific log lines cited.');
+      doc.text('No specific log lines verified.');
     } else {
       report.supportingEvidence.forEach((ev) => {
         doc
           .font('Courier-Bold')
           .fontSize(9)
           .fillColor('#0F172A')
-          .text(`L${ev.lineNumber} [${ev.level}] ${ev.timestamp}`);
+          .text(
+            `L${ev.lineNumber} [${ev.level}]${ev.service ? ` (${ev.service})` : ''} ${ev.timestamp}`
+          );
         doc
           .font('Courier')
           .fontSize(8.5)
@@ -204,8 +243,35 @@ export function buildInvestigationPdfBuffer(
       doc.font('Helvetica').fontSize(10).fillColor('#1E293B');
     }
 
-    // 6. AI Recommendations & Prevention
-    addSectionHeading('6. Debugging Steps, Solutions & Prevention');
+    if (report.chronologicalSequence && report.chronologicalSequence.length > 0) {
+      addSectionHeading('6. Chronological Sequence & Causal Links');
+      report.chronologicalSequence.forEach((step, idx) => {
+        doc
+          .font('Helvetica-Bold')
+          .text(
+            `${idx + 1}. L${step.lineNumber} [${step.level}] ${step.service} @ ${step.timestamp} (${step.relationshipType})`
+          );
+        doc.font('Courier').fontSize(8.5).text(`   ${step.event}`);
+        doc
+          .font('Helvetica')
+          .fontSize(9.5)
+          .fillColor('#475569')
+          .text(`   Causal link: ${step.causalLink}`)
+          .fillColor('#1E293B')
+          .fontSize(10);
+        doc.moveDown(0.2);
+      });
+    }
+
+    // 7. AI Recommendations & Prevention
+    addSectionHeading('7. Debugging Steps, Remediation & Prevention');
+    if (report.debuggingSteps && report.debuggingSteps.length > 0) {
+      doc.font('Helvetica-Bold').text('Prioritized Debugging Steps:');
+      doc.font('Helvetica');
+      report.debuggingSteps.forEach((step, i) => doc.text(`${i + 1}. ${step}`));
+      doc.moveDown(0.4);
+    }
+
     report.recommendations.forEach((rec, idx) => {
       doc.font('Helvetica-Bold').text(`${idx + 1}. ${rec.title}`);
       doc.font('Helvetica').text(rec.explanation);
@@ -215,7 +281,7 @@ export function buildInvestigationPdfBuffer(
         rec.debuggingSteps.forEach((step) => doc.text(`   - ${step}`));
       }
       if (rec.possibleSolutions.length > 0) {
-        doc.font('Helvetica-Bold').text('   Possible Solutions:');
+        doc.font('Helvetica-Bold').text('   Suggested Remediation:');
         doc.font('Helvetica');
         rec.possibleSolutions.forEach((sol) => doc.text(`   - ${sol}`));
       }
@@ -227,9 +293,14 @@ export function buildInvestigationPdfBuffer(
       doc.moveDown(0.4);
     });
 
-    // 7. Incident Causality Sequence & Conclusion
+    if (report.missingInformation && report.missingInformation.length > 0) {
+      addSectionHeading('8. Missing Information Required to Confirm Diagnosis');
+      report.missingInformation.forEach((gap) => doc.text(`• ${gap}`));
+    }
+
+    // 9. Incident Causality Sequence & Conclusion
     if (record.causalityGraph && record.causalityGraph.nodes.length > 0) {
-      addSectionHeading('7. Incident Causality Sequence');
+      addSectionHeading('9. Incident Causality Map Stages');
       record.causalityGraph.nodes.forEach((node, idx) => {
         doc
           .font('Helvetica-Bold')
@@ -247,9 +318,9 @@ export function buildInvestigationPdfBuffer(
       doc.font('Helvetica').fontSize(10).fillColor('#1E293B');
     }
 
-    addSectionHeading('8. Investigation Conclusion');
+    addSectionHeading('10. Investigation Conclusion');
     doc.text(
-      `Status: ${record.status.toUpperCase()} | Confidence: ${report.confidence.level} (${report.confidence.score}%)`
+      `Status: ${record.status.toUpperCase()} | Diagnosis: ${(report.diagnosisStatus ?? 'probable').toUpperCase()} | Confidence: ${report.confidence.level} (${report.confidence.score}%)`
     );
     doc.moveDown(0.25);
     doc.text(report.probableRootCause);
