@@ -8,6 +8,7 @@ import {
   RefreshCw,
   Send,
   ShieldAlert,
+  Trash2,
 } from 'lucide-react';
 import type {
   ChatMessage,
@@ -16,12 +17,12 @@ import type {
   LogLevel,
 } from '../types/logsense';
 import { formatInvestigationSummary } from '../lib/clipboard';
+import { AssistantMessageCard, buildStarterQuestions } from './AssistantMessageCard';
 import { CausalityMap } from './CausalityMap';
 import { ErrorTrendChart, SeverityDistributionChart } from './Charts';
 import { CopyButton } from './ui/CopyButton';
 import {
   EmptyState,
-  FormattedMarkdown,
   PageHeader,
   SEVERITY_META,
   StatusToggle,
@@ -36,19 +37,14 @@ interface RootCauseViewProps {
   onReanalyze: (mode: 'auto' | 'local') => void;
   onUpdateStatus: (status: InvestigationStatus) => void;
   onSendQuestion: (question: string) => void;
+  onClearChat?: () => void;
+  onOpenInvestigation?: (id: string) => void;
   onInspectLine: (lineNumber: number) => void;
   onOpenExplorerWithLevel?: (level: 'ALL' | LogLevel) => void;
   onOpenAssistantDrawer: () => void;
   onNavigateUpload: () => void;
   onNotify?: (variant: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
-
-const SUGGESTED_QUESTIONS = [
-  'Why did this incident occur?',
-  'What happened right before the first error?',
-  'Which services or errors are correlated?',
-  'What should I verify first to remediate?',
-];
 
 function CollapsibleSection({
   title,
@@ -108,7 +104,9 @@ export function RootCauseView({
   onReanalyze,
   onUpdateStatus,
   onSendQuestion,
+  onClearChat,
   onInspectLine,
+  onOpenInvestigation,
   onOpenExplorerWithLevel,
   onOpenAssistantDrawer,
   onNavigateUpload,
@@ -117,6 +115,21 @@ export function RootCauseView({
   const [questionInput, setQuestionInput] = useState('');
   const [clusterCategory, setClusterCategory] = useState<'all' | 'critical' | 'error' | 'warning'>('all');
   const chatInputRef = useRef<HTMLInputElement | null>(null);
+
+  const starterQuestions = useMemo(
+    () => (investigation ? buildStarterQuestions(investigation) : []),
+    [investigation]
+  );
+
+  const lastAssistantId = useMemo(() => {
+    if (!investigation) return null;
+    for (let i = investigation.chatMessages.length - 1; i >= 0; i--) {
+      if (investigation.chatMessages[i].role === 'assistant') {
+        return investigation.chatMessages[i].id;
+      }
+    }
+    return null;
+  }, [investigation]);
 
   const timelineEvents = useMemo(() => {
     if (!investigation) return [];
@@ -551,23 +564,36 @@ export function RootCauseView({
       {/* Inline AI Follow-up Q&A */}
       <CollapsibleSection
         title="Ask follow-up questions"
-        subtitle="Grounded in this investigation's exact log lines. Every cited line opens directly in the Incidents timeline."
+        subtitle="Specialized log investigation assistant grounded in this analysis. Conversation stays isolated to this investigation and session."
         defaultOpen
         headerAction={
-          <button
-            type="button"
-            onClick={onOpenAssistantDrawer}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] px-2.5 py-1 text-xs font-medium text-neutral-700 dark:text-[#c7d0e0] transition-colors hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400"
-          >
-            <MessageSquare className="h-3.5 w-3.5" />
-            Pop out drawer
-          </button>
+          <div className="flex items-center gap-2">
+            {investigation.chatMessages.length > 0 && onClearChat && (
+              <button
+                type="button"
+                onClick={onClearChat}
+                disabled={chatSending}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] px-2.5 py-1 text-xs font-medium text-neutral-600 dark:text-[#94a0b8] transition-colors hover:border-red-500/60 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-45"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Clear
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenAssistantDrawer}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] px-2.5 py-1 text-xs font-medium text-neutral-700 dark:text-[#c7d0e0] transition-colors hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400"
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              Pop out drawer
+            </button>
+          </div>
         }
       >
         <div className="space-y-4">
           {investigation.chatMessages.length === 0 ? (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {SUGGESTED_QUESTIONS.map((q) => (
+              {starterQuestions.map((q) => (
                 <button
                   key={q}
                   type="button"
@@ -580,66 +606,19 @@ export function RootCauseView({
               ))}
             </div>
           ) : (
-            <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1">
+            <div className="space-y-3.5 max-h-[460px] overflow-y-auto pr-1">
               {investigation.chatMessages.map((msg: ChatMessage) => (
-                <div
+                <AssistantMessageCard
                   key={msg.id}
-                  className={`flex flex-col ${
-                    msg.role === 'user' ? 'items-end' : 'items-start'
-                  }`}
-                >
-                  <div
-                    className={`max-w-[90%] rounded-lg px-3.5 py-2.5 text-xs leading-relaxed ${
-                      msg.role === 'user'
-                        ? 'bg-blue-600 text-white'
-                        : 'border border-[#e3e7ed] dark:border-[#232936] bg-[#f5f6f8] dark:bg-[#0a0c10] text-neutral-800 dark:text-[#e6eaf2]'
-                    }`}
-                  >
-                    {msg.role === 'assistant' ? (
-                      <FormattedMarkdown content={msg.content} />
-                    ) : (
-                      <div className="whitespace-pre-wrap break-words">{msg.content}</div>
-                    )}
-                    {msg.role === 'assistant' &&
-                      msg.citations &&
-                      msg.citations.length > 0 && (
-                        <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-2">
-                          <span className="text-[11px] text-neutral-500 dark:text-[#8693ab]">
-                            Lines:
-                          </span>
-                          {msg.citations.map((line) => (
-                            <button
-                              key={line}
-                              type="button"
-                              onClick={() => onInspectLine(line)}
-                              className="rounded border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#161a23] px-1.5 py-0.5 font-mono text-[11px] text-blue-600 dark:text-blue-400 transition-colors hover:border-blue-500"
-                            >
-                              L{line}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                  </div>
-                  <div className="mt-1 flex items-center gap-2 font-mono text-[10px] text-neutral-500 dark:text-[#7a869e]">
-                    <span>
-                      {msg.role === 'user'
-                        ? 'You'
-                        : msg.mode === 'gemini'
-                          ? 'Gemini'
-                          : 'Local Rules'}{' '}
-                      · {new Date(msg.createdAt).toLocaleTimeString()}
-                    </span>
-                    {msg.role === 'assistant' && (
-                      <CopyButton
-                        text={msg.content}
-                        label="Copy"
-                        successMessage="Assistant reply copied"
-                        onNotify={onNotify}
-                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-sans text-[10px] text-neutral-500 dark:text-[#8693ab] transition-colors hover:bg-neutral-200/70 dark:hover:bg-[#1c212c] hover:text-neutral-900 dark:hover:text-white"
-                      />
-                    )}
-                  </div>
-                </div>
+                  message={msg}
+                  isLatestAssistant={msg.id === lastAssistantId}
+                  sending={chatSending}
+                  maxBubbleWidth="max-w-[90%]"
+                  onInspectLine={onInspectLine}
+                  onAskFollowUp={onSendQuestion}
+                  onOpenRelatedInvestigation={onOpenInvestigation}
+                  onNotify={onNotify}
+                />
               ))}
             </div>
           )}

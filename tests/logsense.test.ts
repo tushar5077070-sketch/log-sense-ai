@@ -3,9 +3,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { answerLogQuestion } from '../server/modules/aiAnalyzer.ts';
 import {
+  clearChatMessages,
   deleteInvestigation,
+  findSimilarInvestigations,
   getInvestigationById,
+  listInvestigations,
+  saveChatMessage,
   saveInvestigation,
   updateInvestigationStatus,
 } from '../server/modules/database.ts';
@@ -406,9 +411,12 @@ test('SQLite persistence prioritizes critical/error entries during compaction an
     chatMessages: [],
   };
 
+  const ownerA = 'owner-test-a';
+  const ownerB = 'owner-test-b';
+
   try {
-    saveInvestigation(record);
-    const loaded = getInvestigationById(testId);
+    saveInvestigation(record, ownerA);
+    const loaded = getInvestigationById(testId, ownerA);
     assert.ok(loaded, 'Expected investigation to be retrieved from SQLite');
     assert.equal(loaded.fileName, 'sqlite_roundtrip.log');
     assert.equal(loaded.status, 'open');
@@ -421,11 +429,20 @@ test('SQLite persistence prioritizes critical/error entries during compaction an
     );
     assert.ok(loaded.causalityGraph && loaded.causalityGraph.nodes.length >= 1);
 
-    const updated = updateInvestigationStatus(testId, 'resolved');
+    const updated = updateInvestigationStatus(testId, ownerA, 'resolved');
     assert.ok(updated);
     assert.equal(updated.status, 'resolved');
+
+    // Cross-session isolation checks
+    assert.equal(getInvestigationById(testId, ownerB), null);
+    assert.equal(
+      listInvestigations(ownerB).some((item) => item.id === testId),
+      false
+    );
+    assert.equal(updateInvestigationStatus(testId, ownerB, 'open'), null);
+    assert.equal(deleteInvestigation(testId, ownerB), false);
   } finally {
-    const removed = deleteInvestigation(testId);
+    const removed = deleteInvestigation(testId, ownerA);
     assert.equal(removed, true);
   }
 });
@@ -606,4 +623,228 @@ test('buildEvidenceDossier enriches dossier with trace-ID correlations, error co
   assert.ok(dossier.validLineNumbers.has(1));
   assert.ok(dossier.validLineNumbers.has(2));
   assert.ok(dossier.validLineNumbers.has(3));
+});
+
+test('SQLite chat metadata persistence, clearChatMessages, and findSimilarInvestigations enforce owner isolation', () => {
+  const ownerA = `owner-chat-a-${crypto.randomUUID()}`;
+  const ownerB = `owner-chat-b-${crypto.randomUUID()}`;
+  const id1 = `inv-chat-1-${crypto.randomUUID()}`;
+  const id2 = `inv-chat-2-${crypto.randomUUID()}`;
+
+  const raw = [
+    '2026-08-01T10:00:00Z ERROR [db-pool] Database connection timeout after 5000ms',
+    '2026-08-01T10:00:01Z CRITICAL [orders-api] Upstream database connection pool exhausted',
+  ].join('\n');
+
+  const makeRecord = (id: string, fileName: string): InvestigationRecord => {
+    const parsed = parseLogContent(raw, fileName);
+    const clusters = clusterErrorPatterns(parsed.entries);
+    const { summary, timeSeries } = analyzeLogMetrics(
+      parsed.entries,
+      parsed.totalRawLines,
+      parsed.malformedLineCount,
+      { formatDetection: parsed.formatDetection, duplicateSummary: summarizeDuplicates(parsed.entries, clusters) }
+    );
+    const anomalies = detectFrequencyAnomalies(timeSeries, parsed.entries);
+    const chains = buildCorrelationChains(parsed.entries);
+    const causalityGraph = buildCausalityGraph(parsed.entries, clusters, chains);
+    const rootCauseReport = runLocalRuleBasedAnalysis(parsed.entries, summary, clusters, anomalies, chains);
+    return {
+      id,
+      fileName,
+      fileFormat: 'log',
+      fileSizeBytes: Buffer.byteLength(raw, 'utf8'),
+      status: 'open',
+      createdAt: new Date().toISOString(),
+      summary,
+      timeSeries,
+      errorClusters: clusters,
+      anomalies,
+      correlationChains: chains,
+      causalityGraph,
+      redaction: { redactionCount: 0, redactionTypes: [] },
+      rootCauseReport,
+      logEntries: parsed.entries,
+      chatMessages: [],
+    };
+  };
+
+  try {
+    const rec1 = makeRecord(id1, 'incident_one.log');
+    const rec2 = makeRecord(id2, 'incident_two.log');
+    saveInvestigation(rec1, ownerA);
+    saveInvestigation(rec2, ownerA);
+
+    const sameOwnerMatches = findSimilarInvestigations(
+      ownerA,
+      id2,
+      rec2.rootCauseReport.probableRootCause,
+      rec2.errorClusters.map((c) => c.template)
+    );
+    assert.ok(sameOwnerMatches.some((m) => m.id === id1), 'Expected matching past incident within same session');
+
+    const otherOwnerMatches = findSimilarInvestigations(
+      ownerB,
+      id2,
+      rec2.rootCauseReport.probableRootCause,
+      rec2.errorClusters.map((c) => c.template)
+    );
+    assert.equal(otherOwnerMatches.length, 0, 'Cross-session similarity lookup must return zero matches');
+
+    const saved = saveChatMessage(
+      id1,
+      ownerA,
+      {
+        id: `msg-${crypto.randomUUID()}`,
+        role: 'assistant',
+        content: 'Database pool exhausted at L1.',
+        citations: [1, 2],
+        mode: 'local-heuristic',
+        createdAt: new Date().toISOString(),
+        answerable: true,
+        evidenceSnippets: [
+          {
+            lineNumber: 1,
+            timestamp: '2026-08-01T10:00:00.000Z',
+            level: 'ERROR',
+            service: 'db-pool',
+            excerpt: 'Database connection timeout after 5000ms',
+          },
+        ],
+        suggestedFollowUps: ['What should I investigate next?'],
+        relatedInvestigations: sameOwnerMatches,
+      }
+    );
+    assert.equal(saved, true);
+
+    // Other owner cannot append or clear chat messages
+    assert.equal(
+      saveChatMessage(id1, ownerB, {
+        id: `msg-evil-${crypto.randomUUID()}`,
+        role: 'user',
+        content: 'Unauthorized prompt',
+        citations: [],
+        mode: 'local-heuristic',
+        createdAt: new Date().toISOString(),
+      }),
+      false
+    );
+    assert.equal(clearChatMessages(id1, ownerB), false);
+
+    const loaded = getInvestigationById(id1, ownerA);
+    assert.equal(loaded?.chatMessages.length, 1);
+    assert.equal(loaded?.chatMessages[0].answerable, true);
+    assert.equal(loaded?.chatMessages[0].evidenceSnippets?.[0].lineNumber, 1);
+    assert.equal(loaded?.chatMessages[0].suggestedFollowUps?.[0], 'What should I investigate next?');
+
+    assert.equal(clearChatMessages(id1, ownerA), true);
+    assert.equal(getInvestigationById(id1, ownerA)?.chatMessages.length, 0);
+  } finally {
+    deleteInvestigation(id1, ownerA);
+    deleteInvestigation(id2, ownerA);
+  }
+});
+
+test('answerLogQuestion handles first-failure, recurrence, unanswerable topics, and follow-up continuity', async () => {
+  const samplePath = path.resolve(
+    process.cwd(),
+    'data/sample_logs/01_database_connection_failure.log'
+  );
+  const raw = fs.readFileSync(samplePath, 'utf8');
+  const parsed = parseLogContent(raw, '01_database_connection_failure.log');
+  const clusters = clusterErrorPatterns(parsed.entries);
+  const { summary, timeSeries } = analyzeLogMetrics(
+    parsed.entries,
+    parsed.totalRawLines,
+    parsed.malformedLineCount,
+    { formatDetection: parsed.formatDetection, duplicateSummary: summarizeDuplicates(parsed.entries, clusters) }
+  );
+  const anomalies = detectFrequencyAnomalies(timeSeries, parsed.entries);
+  const chains = buildCorrelationChains(parsed.entries);
+  const rootCauseReport = runLocalRuleBasedAnalysis(parsed.entries, summary, clusters, anomalies, chains);
+
+  const baseParams = {
+    fileName: '01_database_connection_failure.log',
+    entries: parsed.entries,
+    summary,
+    clusters,
+    anomalies,
+    chains,
+    report: rootCauseReport,
+    forceLocalMode: true,
+  };
+
+  // 1. Which service failed first?
+  const firstFail = await answerLogQuestion({
+    ...baseParams,
+    question: 'Which service failed first?',
+    history: [],
+  });
+  assert.equal(firstFail.answerable, true);
+  assert.ok(firstFail.citations.length >= 1);
+  assert.ok(firstFail.evidenceSnippets.length >= 1);
+  assert.ok(firstFail.suggestedFollowUps.length >= 1);
+
+  // 2. Recurrence with no prior matches vs with a matching same-session incident
+  const noHistory = await answerLogQuestion({
+    ...baseParams,
+    question: 'Have we seen this issue before?',
+    history: [],
+    relatedInvestigations: [],
+  });
+  assert.equal(noHistory.answerable, false);
+  assert.ok(noHistory.missingEvidence && noHistory.missingEvidence.length > 0);
+
+  const withHistory = await answerLogQuestion({
+    ...baseParams,
+    question: 'Have we seen this issue before?',
+    history: [],
+    relatedInvestigations: [
+      {
+        id: 'prior-id-1',
+        fileName: 'yesterday_db.log',
+        createdAt: new Date().toISOString(),
+        similarityNote: 'Shared terms (65% match): database, connection, pool',
+      },
+    ],
+  });
+  assert.equal(withHistory.answerable, true);
+  assert.equal(withHistory.relatedInvestigations?.length, 1);
+  assert.match(withHistory.answer, /yesterday_db\.log/);
+
+  // 3. Unanswerable / off-log question
+  const offTopic = await answerLogQuestion({
+    ...baseParams,
+    question: 'Who deployed this git commit and what is the CPU usage?',
+    history: [],
+  });
+  assert.equal(offTopic.answerable, false);
+  assert.ok(offTopic.missingEvidence && offTopic.missingEvidence.length > 0);
+
+  // 4. Follow-up continuity carrying citations from prior turn
+  const followUp = await answerLogQuestion({
+    ...baseParams,
+    question: 'Can you explain that further and what should I check next?',
+    history: [
+      {
+        id: 'u1',
+        role: 'user',
+        content: 'Which service failed first?',
+        citations: [],
+        mode: 'local-heuristic',
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: firstFail.answer,
+        citations: firstFail.citations,
+        mode: 'local-heuristic',
+        createdAt: new Date().toISOString(),
+      },
+    ],
+  });
+  assert.equal(followUp.answerable, true);
+  assert.ok(followUp.citations.length >= 1);
+  assert.ok(followUp.suggestedFollowUps.length >= 1);
 });

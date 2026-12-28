@@ -607,6 +607,24 @@ export default function App() {
     }
   };
 
+  const handleClearChat = async () => {
+    if (!activeInvestigation) return;
+    setChatError(null);
+    try {
+      const res = await fetch(`/api/investigations/${activeInvestigation.id}/chat`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(data.error ?? 'Could not clear conversation.');
+      }
+      setActiveInvestigation((prev) => (prev ? { ...prev, chatMessages: [] } : prev));
+      pushToast('info', 'Conversation cleared');
+    } catch (err) {
+      pushToast('error', 'Clear failed', err instanceof Error ? err.message : undefined);
+    }
+  };
+
   const handleInspectLineInTimeline = (lineNumber: number) => {
     setSelectedEventLine(lineNumber);
     setActiveNav('incidents');
@@ -1033,7 +1051,9 @@ export default function App() {
                 onReanalyze={handleReanalyze}
                 onUpdateStatus={handleUpdateStatus}
                 onSendQuestion={handleSendQuestion}
+                onClearChat={handleClearChat}
                 onInspectLine={handleInspectLineInTimeline}
+                onOpenInvestigation={handleOpenInvestigation}
                 onOpenExplorerWithLevel={(level) => handleOpenExplorerWithLevel(level)}
                 onOpenAssistantDrawer={() => setAssistantOpen(true)}
                 onNavigateUpload={() => setActiveNav('upload')}
@@ -1125,7 +1145,9 @@ export default function App() {
         onClearDraft={() => setAssistantDraft(null)}
         onClose={() => setAssistantOpen(false)}
         onSendQuestion={handleSendQuestion}
+        onClearChat={handleClearChat}
         onInspectLine={handleInspectLineInTimeline}
+        onOpenInvestigation={handleOpenInvestigation}
         onNavigateUpload={() => setActiveNav('upload')}
         onNotify={pushToast}
       />

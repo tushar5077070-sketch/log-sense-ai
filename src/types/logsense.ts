@@ -242,12 +242,32 @@ export interface LogSummaryStats {
   missingTimestampCount?: number;
 }
 
+export interface EvidenceSnippet {
+  lineNumber: number;
+  timestamp: string;
+  level: string;
+  service: string;
+  excerpt: string;
+}
+
+export interface RelatedInvestigationRef {
+  id: string;
+  fileName: string;
+  createdAt: string;
+  similarityNote: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   citations: number[];
   mode?: 'gemini' | 'local-heuristic';
+  answerable?: boolean;
+  missingEvidence?: string;
+  evidenceSnippets?: EvidenceSnippet[];
+  suggestedFollowUps?: string[];
+  relatedInvestigations?: RelatedInvestigationRef[];
   createdAt: string;
 }
 

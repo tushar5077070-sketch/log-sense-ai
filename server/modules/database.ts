@@ -7,6 +7,7 @@ import type {
   InvestigationRecord,
   InvestigationStatus,
   ParsedLogEntry,
+  RelatedInvestigationRef,
 } from '../../src/types/logsense.ts';
 
 const MAX_STORED_ENTRIES = 5000;
@@ -93,6 +94,7 @@ function getDb(): DatabaseSync {
   db.exec(`
     CREATE TABLE IF NOT EXISTS investigations (
       id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL DEFAULT 'legacy',
       file_name TEXT NOT NULL,
       file_format TEXT NOT NULL,
       file_size_bytes INTEGER NOT NULL,
@@ -115,6 +117,7 @@ function getDb(): DatabaseSync {
       content TEXT NOT NULL,
       citations_json TEXT NOT NULL,
       mode TEXT,
+      meta_json TEXT,
       created_at TEXT NOT NULL,
       FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE CASCADE
     );
@@ -125,10 +128,22 @@ function getDb(): DatabaseSync {
       ON chat_messages(investigation_id, created_at ASC);
   `);
 
-  // Safe migration for existing databases created before status column existed
+  // Safe migrations for existing databases
   const cols = db.prepare(`PRAGMA table_info(investigations)`).all() as Array<{ name: string }>;
   if (!cols.some((c) => c.name === 'status')) {
     db.exec(`ALTER TABLE investigations ADD COLUMN status TEXT NOT NULL DEFAULT 'investigating';`);
+  }
+  if (!cols.some((c) => c.name === 'owner_id')) {
+    db.exec(`ALTER TABLE investigations ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy';`);
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_investigations_owner_created
+      ON investigations(owner_id, created_at DESC);
+  `);
+
+  const chatCols = db.prepare(`PRAGMA table_info(chat_messages)`).all() as Array<{ name: string }>;
+  if (!chatCols.some((c) => c.name === 'meta_json')) {
+    db.exec(`ALTER TABLE chat_messages ADD COLUMN meta_json TEXT;`);
   }
 
   dbInstance = db;
@@ -136,11 +151,9 @@ function getDb(): DatabaseSync {
 }
 
 /**
- * Persists a completed investigation record into SQLite.
- * Preserves all failure entries when compacting large logs (>5,000 entries)
- * and records storage counts explicitly in summary metadata.
+ * Persists a completed investigation record into SQLite scoped strictly to ownerId.
  */
-export function saveInvestigation(record: InvestigationRecord): void {
+export function saveInvestigation(record: InvestigationRecord, ownerId: string): void {
   const db = getDb();
   const { stored, compactedFromCount } = compactEntriesForStorage(record.logEntries);
   const compactRecord: InvestigationRecord = {
@@ -156,11 +169,25 @@ export function saveInvestigation(record: InvestigationRecord): void {
   };
 
   const stmt = db.prepare(`
-    INSERT OR REPLACE INTO investigations (
-      id, file_name, file_format, file_size_bytes, status, created_at,
+    INSERT INTO investigations (
+      id, owner_id, file_name, file_format, file_size_bytes, status, created_at,
       total_entries, error_count, critical_count, warning_count,
       analysis_mode, probable_root_cause, confidence_level, payload_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      file_name = excluded.file_name,
+      file_format = excluded.file_format,
+      file_size_bytes = excluded.file_size_bytes,
+      status = excluded.status,
+      total_entries = excluded.total_entries,
+      error_count = excluded.error_count,
+      critical_count = excluded.critical_count,
+      warning_count = excluded.warning_count,
+      analysis_mode = excluded.analysis_mode,
+      probable_root_cause = excluded.probable_root_cause,
+      confidence_level = excluded.confidence_level,
+      payload_json = excluded.payload_json
+    WHERE investigations.owner_id = excluded.owner_id
   `);
 
   const errorCount = record.summary.severityCounts.ERROR;
@@ -170,6 +197,7 @@ export function saveInvestigation(record: InvestigationRecord): void {
 
   stmt.run(
     record.id,
+    ownerId,
     record.fileName,
     record.fileFormat,
     record.fileSizeBytes,
@@ -187,9 +215,9 @@ export function saveInvestigation(record: InvestigationRecord): void {
 }
 
 /**
- * Lists saved investigations sorted by newest first.
+ * Lists saved investigations belonging strictly to ownerId, sorted by newest first.
  */
-export function listInvestigations(): InvestigationListItem[] {
+export function listInvestigations(ownerId: string): InvestigationListItem[] {
   const db = getDb();
   const stmt = db.prepare(`
     SELECT
@@ -197,11 +225,12 @@ export function listInvestigations(): InvestigationListItem[] {
       total_entries, error_count, critical_count, warning_count,
       analysis_mode, probable_root_cause, confidence_level
     FROM investigations
+    WHERE owner_id = ?
     ORDER BY created_at DESC
     LIMIT 100
   `);
 
-  const rows = stmt.all() as Array<{
+  const rows = stmt.all(ownerId) as Array<{
     id: string;
     file_name: string;
     file_format: string;
@@ -234,13 +263,26 @@ export function listInvestigations(): InvestigationListItem[] {
   }));
 }
 
+interface StoredChatMeta {
+  answerable?: boolean;
+  missingEvidence?: string;
+  evidenceSnippets?: ChatMessage['evidenceSnippets'];
+  suggestedFollowUps?: string[];
+  relatedInvestigations?: RelatedInvestigationRef[];
+}
+
 /**
- * Retrieves a complete investigation record and its Q&A chat history by ID.
+ * Retrieves a complete investigation record and its Q&A chat history by ID and ownerId.
  */
-export function getInvestigationById(id: string): InvestigationRecord | null {
+export function getInvestigationById(
+  id: string,
+  ownerId: string
+): InvestigationRecord | null {
   const db = getDb();
-  const stmt = db.prepare(`SELECT status, payload_json FROM investigations WHERE id = ?`);
-  const row = stmt.get(id) as
+  const stmt = db.prepare(
+    `SELECT status, payload_json FROM investigations WHERE id = ? AND owner_id = ?`
+  );
+  const row = stmt.get(id, ownerId) as
     | { status: InvestigationStatus | null; payload_json: string }
     | undefined;
   if (!row) return null;
@@ -249,7 +291,7 @@ export function getInvestigationById(id: string): InvestigationRecord | null {
   parsed.status = row.status ?? parsed.status ?? 'investigating';
 
   const chatStmt = db.prepare(`
-    SELECT id, role, content, citations_json, mode, created_at
+    SELECT id, role, content, citations_json, mode, meta_json, created_at
     FROM chat_messages
     WHERE investigation_id = ?
     ORDER BY created_at ASC
@@ -260,35 +302,137 @@ export function getInvestigationById(id: string): InvestigationRecord | null {
     content: string;
     citations_json: string;
     mode: 'gemini' | 'local-heuristic' | null;
+    meta_json: string | null;
     created_at: string;
   }>;
 
-  parsed.chatMessages = chatRows.map((c) => ({
-    id: c.id,
-    role: c.role,
-    content: c.content,
-    citations: JSON.parse(c.citations_json) as number[],
-    mode: c.mode ?? undefined,
-    createdAt: c.created_at,
-  }));
+  parsed.chatMessages = chatRows.map((c) => {
+    let meta: StoredChatMeta = {};
+    if (c.meta_json) {
+      try {
+        meta = JSON.parse(c.meta_json) as StoredChatMeta;
+      } catch {
+        meta = {};
+      }
+    }
+    return {
+      id: c.id,
+      role: c.role,
+      content: c.content,
+      citations: JSON.parse(c.citations_json) as number[],
+      mode: c.mode ?? undefined,
+      answerable: meta.answerable,
+      missingEvidence: meta.missingEvidence,
+      evidenceSnippets: meta.evidenceSnippets,
+      suggestedFollowUps: meta.suggestedFollowUps,
+      relatedInvestigations: meta.relatedInvestigations,
+      createdAt: c.created_at,
+    };
+  });
 
   return parsed;
 }
 
 /**
- * Updates investigation workflow status (open / investigating / resolved).
+ * Finds similar past investigations strictly within the SAME user/session (ownerId)
+ * to answer "Have we seen this issue before?" without leaking across sessions.
+ */
+export function findSimilarInvestigations(
+  ownerId: string,
+  currentId: string,
+  probableRootCause: string,
+  clusterTemplates: string[]
+): RelatedInvestigationRef[] {
+  const db = getDb();
+  const stmt = db.prepare(`
+    SELECT id, file_name, created_at, probable_root_cause, payload_json
+    FROM investigations
+    WHERE owner_id = ? AND id != ?
+    ORDER BY created_at DESC
+    LIMIT 30
+  `);
+  const rows = stmt.all(ownerId, currentId) as Array<{
+    id: string;
+    file_name: string;
+    created_at: string;
+    probable_root_cause: string;
+    payload_json: string;
+  }>;
+
+  const tokenize = (text: string) =>
+    new Set(
+      text
+        .toLowerCase()
+        .replace(/[^a-z0-9_]+/g, ' ')
+        .split(/\s+/)
+        .filter(
+          (w) =>
+            w.length >= 4 &&
+            !['error', 'failed', 'failure', 'with', 'from', 'that', 'this', 'have', 'been', 'were', 'when', 'logs', 'service', 'application', 'detected'].includes(w)
+        )
+    );
+
+  const curCauseTokens = tokenize(probableRootCause);
+  const curTemplateTokens = tokenize(clusterTemplates.slice(0, 6).join(' '));
+  const curAll = new Set([...curCauseTokens, ...curTemplateTokens]);
+  if (curAll.size === 0) return [];
+
+  const matches: Array<{ ref: RelatedInvestigationRef; score: number }> = [];
+  for (const row of rows) {
+    let pastTemplates: string[] = [];
+    try {
+      const parsed = JSON.parse(row.payload_json) as {
+        errorClusters?: Array<{ template?: string; sampleMessage?: string }>;
+      };
+      pastTemplates = (parsed.errorClusters ?? [])
+        .slice(0, 6)
+        .map((c) => `${c.template ?? ''} ${c.sampleMessage ?? ''}`);
+    } catch {
+      pastTemplates = [];
+    }
+
+    const pastTokens = tokenize(`${row.probable_root_cause} ${pastTemplates.join(' ')}`);
+    const shared: string[] = [];
+    for (const tok of curAll) {
+      if (pastTokens.has(tok)) shared.push(tok);
+    }
+    const unionSize = new Set([...curAll, ...pastTokens]).size;
+    const jaccard = unionSize > 0 ? shared.length / unionSize : 0;
+
+    if (shared.length >= 2 && jaccard >= 0.12) {
+      matches.push({
+        score: jaccard,
+        ref: {
+          id: row.id,
+          fileName: row.file_name,
+          createdAt: row.created_at,
+          similarityNote: `Shared terms (${Math.round(jaccard * 100)}% match): ${shared.slice(0, 5).join(', ')}`,
+        },
+      });
+    }
+  }
+
+  return matches
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 4)
+    .map((m) => m.ref);
+}
+
+/**
+ * Updates investigation workflow status (open / investigating / resolved) scoped to ownerId.
  */
 export function updateInvestigationStatus(
   id: string,
+  ownerId: string,
   status: InvestigationStatus
 ): InvestigationRecord | null {
-  const existing = getInvestigationById(id);
+  const existing = getInvestigationById(id, ownerId);
   if (!existing) return null;
 
   const updated: InvestigationRecord = { ...existing, status };
   const db = getDb();
   const stmt = db.prepare(
-    `UPDATE investigations SET status = ?, payload_json = ? WHERE id = ?`
+    `UPDATE investigations SET status = ?, payload_json = ? WHERE id = ? AND owner_id = ?`
   );
   const { stored, compactedFromCount } = compactEntriesForStorage(updated.logEntries);
   const compact: InvestigationRecord = {
@@ -301,19 +445,36 @@ export function updateInvestigationStatus(
     logEntries: stored,
     chatMessages: [],
   };
-  stmt.run(status, JSON.stringify(compact), id);
+  stmt.run(status, JSON.stringify(compact), id, ownerId);
   return updated;
 }
 
 /**
- * Appends a chat message for an existing investigation.
+ * Appends a chat message for an existing investigation owned by ownerId.
  */
-export function saveChatMessage(investigationId: string, msg: ChatMessage): void {
+export function saveChatMessage(
+  investigationId: string,
+  ownerId: string,
+  msg: ChatMessage
+): boolean {
   const db = getDb();
+  const ownership = db
+    .prepare(`SELECT 1 FROM investigations WHERE id = ? AND owner_id = ?`)
+    .get(investigationId, ownerId);
+  if (!ownership) return false;
+
+  const meta: StoredChatMeta = {
+    answerable: msg.answerable,
+    missingEvidence: msg.missingEvidence,
+    evidenceSnippets: msg.evidenceSnippets,
+    suggestedFollowUps: msg.suggestedFollowUps,
+    relatedInvestigations: msg.relatedInvestigations,
+  };
+
   const stmt = db.prepare(`
     INSERT INTO chat_messages (
-      id, investigation_id, role, content, citations_json, mode, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      id, investigation_id, role, content, citations_json, mode, meta_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     msg.id,
@@ -322,23 +483,39 @@ export function saveChatMessage(investigationId: string, msg: ChatMessage): void
     msg.content,
     JSON.stringify(msg.citations ?? []),
     msg.mode ?? null,
+    JSON.stringify(meta),
     msg.createdAt
   );
+  return true;
 }
 
 /**
- * Updates the root cause report on an existing investigation (e.g. re-run with Gemini or Local mode).
+ * Clears conversation history inside a single investigation owned by ownerId.
  */
-export function updateInvestigationReport(record: InvestigationRecord): void {
-  saveInvestigation(record);
-}
-
-/**
- * Deletes an investigation by ID.
- */
-export function deleteInvestigation(id: string): boolean {
+export function clearChatMessages(investigationId: string, ownerId: string): boolean {
   const db = getDb();
-  const stmt = db.prepare(`DELETE FROM investigations WHERE id = ?`);
-  const res = stmt.run(id);
+  const ownership = db
+    .prepare(`SELECT 1 FROM investigations WHERE id = ? AND owner_id = ?`)
+    .get(investigationId, ownerId);
+  if (!ownership) return false;
+
+  db.prepare(`DELETE FROM chat_messages WHERE investigation_id = ?`).run(investigationId);
+  return true;
+}
+
+/**
+ * Updates the root cause report on an existing investigation owned by ownerId.
+ */
+export function updateInvestigationReport(record: InvestigationRecord, ownerId: string): void {
+  saveInvestigation(record, ownerId);
+}
+
+/**
+ * Deletes an investigation by ID scoped strictly to ownerId.
+ */
+export function deleteInvestigation(id: string, ownerId: string): boolean {
+  const db = getDb();
+  const stmt = db.prepare(`DELETE FROM investigations WHERE id = ? AND owner_id = ?`);
+  const res = stmt.run(id, ownerId);
   return Number(res.changes ?? 0) > 0;
 }

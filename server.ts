@@ -14,7 +14,9 @@ import type {
 } from './src/types/logsense.ts';
 import { answerLogQuestion, generateRootCauseAnalysis } from './server/modules/aiAnalyzer.ts';
 import {
+  clearChatMessages,
   deleteInvestigation,
+  findSimilarInvestigations,
   getInvestigationById,
   listInvestigations,
   saveChatMessage,
@@ -22,6 +24,11 @@ import {
   updateInvestigationReport,
   updateInvestigationStatus,
 } from './server/modules/database.ts';
+import {
+  csrfOriginCheck,
+  getRequestSessionId,
+  sessionMiddleware,
+} from './server/modules/session.ts';
 import { analyzeLogMetrics } from './server/modules/errorDetector.ts';
 import { parseLogStream } from './server/modules/logParser.ts';
 import {
@@ -160,10 +167,11 @@ async function runFullAnalysisPipeline(params: {
   rawBuffer: Buffer;
   fileName: string;
   fileSizeBytes: number;
+  ownerId: string;
   forceLocalMode?: boolean;
   onProgress?: ProgressCallback;
 }): Promise<InvestigationRecord> {
-  const { rawBuffer, fileName, fileSizeBytes, forceLocalMode, onProgress } = params;
+  const { rawBuffer, fileName, fileSizeBytes, ownerId, forceLocalMode, onProgress } = params;
 
   onProgress?.(
     'reading',
@@ -286,7 +294,7 @@ async function runFullAnalysisPipeline(params: {
     chatMessages: [],
   };
 
-  saveInvestigation(record);
+  saveInvestigation(record, ownerId);
 
   return record;
 }
@@ -370,6 +378,7 @@ async function handleStreamableAnalysis(
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
+  app.use('/api', sessionMiddleware, csrfOriginCheck);
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
@@ -403,6 +412,7 @@ async function startServer() {
             rawBuffer,
             fileName,
             fileSizeBytes,
+            ownerId: getRequestSessionId(req),
             forceLocalMode,
             onProgress,
           })
@@ -442,6 +452,7 @@ async function startServer() {
           rawBuffer: buf,
           fileName: safeName,
           fileSizeBytes: buf.byteLength,
+          ownerId: getRequestSessionId(req),
           forceLocalMode,
           onProgress,
         })
@@ -466,6 +477,7 @@ async function startServer() {
           rawBuffer: Buffer.from(sample.content, 'utf8'),
           fileName: sample.meta.fileName,
           fileSizeBytes: sample.sizeBytes,
+          ownerId: getRequestSessionId(req),
           forceLocalMode,
           onProgress,
         })
@@ -476,9 +488,9 @@ async function startServer() {
     }
   });
 
-  app.get('/api/investigations', (_req: Request, res: Response) => {
+  app.get('/api/investigations', (req: Request, res: Response) => {
     try {
-      const items = listInvestigations();
+      const items = listInvestigations(getRequestSessionId(req));
       res.json({ investigations: items });
     } catch (err) {
       const formatted = formatApiError(err);
@@ -488,7 +500,10 @@ async function startServer() {
 
   app.get('/api/investigations/:id', (req: Request, res: Response) => {
     try {
-      const record = getInvestigationById(String(req.params.id));
+      const record = getInvestigationById(
+        String(req.params.id),
+        getRequestSessionId(req)
+      );
       if (!record) {
         res.status(404).json({ error: 'Investigation not found.' });
         return;
@@ -514,7 +529,11 @@ async function startServer() {
         res.status(400).json({ error: 'Invalid status. Expected open, investigating, or resolved.' });
         return;
       }
-      const updated = updateInvestigationStatus(String(req.params.id), status);
+      const updated = updateInvestigationStatus(
+        String(req.params.id),
+        getRequestSessionId(req),
+        status
+      );
       if (!updated) {
         res.status(404).json({ error: 'Investigation not found.' });
         return;
@@ -528,7 +547,8 @@ async function startServer() {
 
   app.post('/api/investigations/:id/reanalyze', async (req: Request, res: Response) => {
     try {
-      const record = getInvestigationById(String(req.params.id));
+      const ownerId = getRequestSessionId(req);
+      const record = getInvestigationById(String(req.params.id), ownerId);
       if (!record) {
         res.status(404).json({ error: 'Investigation not found.' });
         return;
@@ -548,7 +568,7 @@ async function startServer() {
         ...record,
         rootCauseReport: updatedReport,
       };
-      updateInvestigationReport(updated);
+      updateInvestigationReport(updated, ownerId);
       res.json({ investigation: updated });
     } catch (err) {
       const formatted = formatApiError(err);
@@ -558,7 +578,10 @@ async function startServer() {
 
   app.delete('/api/investigations/:id', (req: Request, res: Response) => {
     try {
-      const deleted = deleteInvestigation(String(req.params.id));
+      const deleted = deleteInvestigation(
+        String(req.params.id),
+        getRequestSessionId(req)
+      );
       if (!deleted) {
         res.status(404).json({ error: 'Investigation not found.' });
         return;
@@ -572,7 +595,8 @@ async function startServer() {
 
   app.post('/api/investigations/:id/chat', async (req: Request, res: Response) => {
     try {
-      const record = getInvestigationById(String(req.params.id));
+      const ownerId = getRequestSessionId(req);
+      const record = getInvestigationById(String(req.params.id), ownerId);
       if (!record) {
         res.status(404).json({ error: 'Investigation not found.' });
         return;
@@ -587,6 +611,14 @@ async function startServer() {
         res.status(400).json({ error: 'Question exceeds 2000 character limit.' });
         return;
       }
+      const forceLocalMode = req.body?.mode === 'local';
+
+      const relatedInvestigations = findSimilarInvestigations(
+        ownerId,
+        record.id,
+        record.rootCauseReport.probableRootCause,
+        record.errorClusters.map((c) => c.template)
+      );
 
       const userMsg: ChatMessage = {
         id: crypto.randomUUID(),
@@ -606,6 +638,8 @@ async function startServer() {
         chains: record.correlationChains,
         report: record.rootCauseReport,
         history: record.chatMessages,
+        relatedInvestigations,
+        forceLocalMode,
       });
 
       const assistantMsg: ChatMessage = {
@@ -614,11 +648,16 @@ async function startServer() {
         content: reply.answer,
         citations: reply.citations,
         mode: reply.mode,
+        answerable: reply.answerable,
+        missingEvidence: reply.missingEvidence,
+        evidenceSnippets: reply.evidenceSnippets,
+        suggestedFollowUps: reply.suggestedFollowUps,
+        relatedInvestigations: reply.relatedInvestigations,
         createdAt: new Date().toISOString(),
       };
 
-      saveChatMessage(record.id, userMsg);
-      saveChatMessage(record.id, assistantMsg);
+      saveChatMessage(record.id, ownerId, userMsg);
+      saveChatMessage(record.id, ownerId, assistantMsg);
 
       res.json({
         messages: [...record.chatMessages, userMsg, assistantMsg],
@@ -630,9 +669,29 @@ async function startServer() {
     }
   });
 
+  app.delete('/api/investigations/:id/chat', (req: Request, res: Response) => {
+    try {
+      const cleared = clearChatMessages(
+        String(req.params.id),
+        getRequestSessionId(req)
+      );
+      if (!cleared) {
+        res.status(404).json({ error: 'Investigation not found.' });
+        return;
+      }
+      res.json({ ok: true, messages: [] });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
   app.get('/api/investigations/:id/report.pdf', async (req: Request, res: Response) => {
     try {
-      const record = getInvestigationById(String(req.params.id));
+      const record = getInvestigationById(
+        String(req.params.id),
+        getRequestSessionId(req)
+      );
       if (!record) {
         res.status(404).json({ error: 'Investigation not found.' });
         return;

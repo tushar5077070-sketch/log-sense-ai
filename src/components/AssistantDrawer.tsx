@@ -1,8 +1,7 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { AlertCircle, MessageSquare, Send, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { AlertCircle, MessageSquare, Send, Trash2, X } from 'lucide-react';
 import type { ChatMessage, InvestigationRecord } from '../types/logsense';
-import { CopyButton } from './ui/CopyButton';
-import { FormattedMarkdown } from './ui/DesignSystem';
+import { AssistantMessageCard, buildStarterQuestions } from './AssistantMessageCard';
 
 interface AssistantDrawerProps {
   open: boolean;
@@ -13,17 +12,12 @@ interface AssistantDrawerProps {
   onClearDraft: () => void;
   onClose: () => void;
   onSendQuestion: (question: string) => void;
+  onClearChat?: () => void;
   onInspectLine: (lineNumber: number) => void;
+  onOpenInvestigation?: (id: string) => void;
   onNavigateUpload: () => void;
   onNotify?: (variant: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
-
-const SUGGESTED_QUESTIONS = [
-  'Why did this incident occur?',
-  'What happened right before the first error?',
-  'Which errors are related?',
-  'What should I check first?',
-];
 
 export function AssistantDrawer({
   open,
@@ -34,13 +28,30 @@ export function AssistantDrawer({
   onClearDraft,
   onClose,
   onSendQuestion,
+  onClearChat,
   onInspectLine,
+  onOpenInvestigation,
   onNavigateUpload,
   onNotify,
 }: AssistantDrawerProps) {
   const [input, setInput] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
   const streamEndRef = useRef<HTMLDivElement | null>(null);
+
+  const starterQuestions = useMemo(
+    () => (investigation ? buildStarterQuestions(investigation) : []),
+    [investigation]
+  );
+
+  const lastAssistantId = useMemo(() => {
+    if (!investigation) return null;
+    for (let i = investigation.chatMessages.length - 1; i >= 0; i--) {
+      if (investigation.chatMessages[i].role === 'assistant') {
+        return investigation.chatMessages[i].id;
+      }
+    }
+    return null;
+  }, [investigation]);
 
   useEffect(() => {
     if (draftPrompt) {
@@ -86,7 +97,7 @@ export function AssistantDrawer({
       className="fixed inset-0 z-50 flex justify-end"
       role="dialog"
       aria-modal="true"
-      aria-label="AI Assistant Drawer"
+      aria-label="AI Incident Investigation Assistant"
     >
       {/* Backdrop */}
       <button
@@ -104,29 +115,43 @@ export function AssistantDrawer({
             <div className="flex items-center gap-2">
               <MessageSquare className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
               <h2 className="font-display text-sm font-semibold text-neutral-900 dark:text-white">
-                AI Assistant
+                Incident Assistant
               </h2>
             </div>
             {investigation ? (
               <p className="mt-0.5 truncate font-mono text-[11px] text-neutral-500 dark:text-[#8693ab]">
-                {investigation.fileName} · {investigation.summary.totalEntries} entries
+                {investigation.fileName} · {investigation.summary.totalEntries} entries · session-isolated
               </p>
             ) : (
               <p className="mt-0.5 text-[11px] text-neutral-500 dark:text-[#8693ab]">
-                Load an investigation to ask grounded questions
+                Load an investigation to ask log-grounded questions
               </p>
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close AI Assistant"
-            title="Close (Esc)"
-            className="rounded-md p-1.5 text-neutral-500 dark:text-[#8693ab] transition-colors hover:bg-neutral-100 dark:hover:bg-[#1c212c] hover:text-neutral-900 dark:hover:text-white"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            {investigation && investigation.chatMessages.length > 0 && onClearChat && (
+              <button
+                type="button"
+                onClick={onClearChat}
+                disabled={sending}
+                aria-label="Clear conversation"
+                title="Clear conversation for this investigation"
+                className="rounded-md p-1.5 text-neutral-500 dark:text-[#8693ab] transition-colors hover:bg-neutral-100 dark:hover:bg-[#1c212c] hover:text-red-600 dark:hover:text-red-400 disabled:opacity-45"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close AI Assistant"
+              title="Close (Esc)"
+              className="rounded-md p-1.5 text-neutral-500 dark:text-[#8693ab] transition-colors hover:bg-neutral-100 dark:hover:bg-[#1c212c] hover:text-neutral-900 dark:hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         {/* Body */}
@@ -155,13 +180,13 @@ export function AssistantDrawer({
               {investigation.chatMessages.length === 0 ? (
                 <div className="space-y-4 py-2">
                   <p className="text-xs leading-relaxed text-neutral-600 dark:text-[#94a0b8]">
-                    Ask follow-up questions without leaving your investigation. Responses reference exact line numbers so you can jump straight into the context panel.
+                    Ask questions about this analysed log file. Every answer references verified log lines, flags when the logs cannot answer, and stays isolated to this investigation and session.
                   </p>
                   <div className="space-y-2">
                     <p className="text-[11px] font-medium text-neutral-500 dark:text-[#8693ab]">
-                      Suggested questions
+                      Suggested investigation questions
                     </p>
-                    {SUGGESTED_QUESTIONS.map((q) => (
+                    {starterQuestions.map((q) => (
                       <button
                         key={q}
                         type="button"
@@ -176,67 +201,26 @@ export function AssistantDrawer({
                 </div>
               ) : (
                 investigation.chatMessages.map((msg: ChatMessage) => (
-                  <div
+                  <AssistantMessageCard
                     key={msg.id}
-                    className={`flex flex-col ${
-                      msg.role === 'user' ? 'items-end' : 'items-start'
-                    }`}
-                  >
-                    <div
-                      className={`max-w-[92%] rounded-lg px-3.5 py-2.5 text-xs leading-relaxed ${
-                        msg.role === 'user'
-                          ? 'bg-blue-600 text-white'
-                          : 'border border-[#e3e7ed] dark:border-[#232936] bg-[#f5f6f8] dark:bg-[#0a0c10] text-neutral-800 dark:text-[#e6eaf2]'
-                      }`}
-                    >
-                      {msg.role === 'assistant' ? (
-                        <FormattedMarkdown content={msg.content} />
-                      ) : (
-                        <div className="whitespace-pre-wrap break-words">{msg.content}</div>
-                      )}
-                      {msg.role === 'assistant' &&
-                        msg.citations &&
-                        msg.citations.length > 0 && (
-                          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-2">
-                            <span className="text-[11px] text-neutral-500 dark:text-[#8693ab]">
-                              Lines:
-                            </span>
-                            {msg.citations.map((line) => (
-                              <button
-                                key={line}
-                                type="button"
-                                onClick={() => {
-                                  onInspectLine(line);
-                                  onClose();
-                                }}
-                                className="rounded border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#161a23] px-1.5 py-0.5 font-mono text-[11px] text-blue-600 dark:text-blue-400 transition-colors hover:border-blue-500"
-                              >
-                                L{line}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                    </div>
-                    <div className="mt-1 flex items-center gap-2 font-mono text-[10px] text-neutral-500 dark:text-[#7a869e]">
-                      <span>
-                        {msg.role === 'user'
-                          ? 'You'
-                          : msg.mode === 'gemini'
-                            ? 'Gemini'
-                            : 'Local Rules'}{' '}
-                        · {new Date(msg.createdAt).toLocaleTimeString()}
-                      </span>
-                      {msg.role === 'assistant' && (
-                        <CopyButton
-                          text={msg.content}
-                          label="Copy"
-                          successMessage="Assistant reply copied"
-                          onNotify={onNotify}
-                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-sans text-[10px] text-neutral-500 dark:text-[#8693ab] transition-colors hover:bg-neutral-200/70 dark:hover:bg-[#1c212c] hover:text-neutral-900 dark:hover:text-white"
-                        />
-                      )}
-                    </div>
-                  </div>
+                    message={msg}
+                    isLatestAssistant={msg.id === lastAssistantId}
+                    sending={sending}
+                    onInspectLine={(line) => {
+                      onInspectLine(line);
+                      onClose();
+                    }}
+                    onAskFollowUp={onSendQuestion}
+                    onOpenRelatedInvestigation={
+                      onOpenInvestigation
+                        ? (id) => {
+                            onOpenInvestigation(id);
+                            onClose();
+                          }
+                        : undefined
+                    }
+                    onNotify={onNotify}
+                  />
                 ))
               )}
 
@@ -270,7 +254,8 @@ export function AssistantDrawer({
                 type="text"
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                placeholder="Ask about an error, line, or cause..."
+                placeholder="Ask about a service, error, line, or fix..."
+                aria-label="Ask a question about this investigation"
                 className="flex-1 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#161a23] px-3 py-2 text-xs text-neutral-900 dark:text-[#e6eaf2] placeholder:text-neutral-400 dark:placeholder:text-[#7a869e] focus:border-blue-500 focus:outline-none"
               />
               <button
