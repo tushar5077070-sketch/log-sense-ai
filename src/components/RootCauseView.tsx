@@ -114,6 +114,7 @@ export function RootCauseView({
   onNotify,
 }: RootCauseViewProps) {
   const [questionInput, setQuestionInput] = useState('');
+  const [clusterCategory, setClusterCategory] = useState<'all' | 'critical' | 'error' | 'warning'>('all');
   const chatInputRef = useRef<HTMLInputElement | null>(null);
 
   const timelineEvents = useMemo(() => {
@@ -540,56 +541,111 @@ export function RootCauseView({
       </CollapsibleSection>
 
       {/* Recurring Error Clusters */}
-      {errorClusters.length > 0 && (
-        <CollapsibleSection
-          title={`Recurring error clusters (${errorClusters.length})`}
-          subtitle="Grouped via TF-IDF template similarity."
-          defaultOpen={false}
-        >
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            {errorClusters.slice(0, 8).map((cluster) => {
-              const meta = SEVERITY_META[cluster.level] ?? SEVERITY_META.UNKNOWN;
-              return (
-                <div
-                  key={cluster.id}
-                  className="rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f5f6f8] dark:bg-[#0a0c10] p-3.5 space-y-1.5"
-                >
-                  <div className="flex items-center justify-between text-xs font-mono">
-                    <span className={`font-semibold ${meta.textClass}`}>
-                      {cluster.level} · {cluster.count}x ({cluster.percentage}%)
-                    </span>
-                    <span className="text-neutral-500 dark:text-[#7a869e]">
-                      {cluster.similarityGroup}
-                    </span>
-                  </div>
-                  <p className="font-mono text-xs text-neutral-800 dark:text-[#e6eaf2] break-words">
-                    {cluster.sampleMessage.slice(0, 160)}
-                  </p>
-                  <div className="flex items-center justify-between gap-2 pt-0.5">
-                    {cluster.sampleLines[0] ? (
-                      <button
-                        type="button"
-                        onClick={() => onInspectLine(cluster.sampleLines[0])}
-                        className="font-mono text-[11px] text-blue-600 dark:text-blue-400 hover:underline"
+      {errorClusters.length > 0 && (() => {
+        const critClusters = errorClusters.filter((c) => (c.severityCategory ?? (c.level === 'CRITICAL' || c.level === 'FATAL' ? 'critical' : c.level === 'ERROR' ? 'error' : 'warning')) === 'critical');
+        const errClusters = errorClusters.filter((c) => (c.severityCategory ?? (c.level === 'ERROR' ? 'error' : c.level === 'WARNING' ? 'warning' : 'critical')) === 'error');
+        const warnClusters = errorClusters.filter((c) => (c.severityCategory ?? (c.level === 'WARNING' ? 'warning' : c.level === 'ERROR' ? 'error' : 'critical')) === 'warning');
+        const visibleClusters =
+          clusterCategory === 'critical'
+            ? critClusters
+            : clusterCategory === 'error'
+              ? errClusters
+              : clusterCategory === 'warning'
+                ? warnClusters
+                : errorClusters;
+        return (
+          <CollapsibleSection
+            title={`Recurring patterns & duplicates (${errorClusters.length})`}
+            subtitle={
+              summary.duplicateSummary
+                ? `${summary.duplicateSummary.exactDuplicateEvents} exact duplicate(s) · ${critClusters.length} critical · ${errClusters.length} error · ${warnClusters.length} warning`
+                : 'Grouped via TF-IDF template similarity.'
+            }
+            defaultOpen={false}
+          >
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter patterns by severity category">
+                {[
+                  { id: 'all' as const, label: `All (${errorClusters.length})` },
+                  { id: 'critical' as const, label: `Critical (${critClusters.length})` },
+                  { id: 'error' as const, label: `Errors (${errClusters.length})` },
+                  { id: 'warning' as const, label: `Warnings (${warnClusters.length})` },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    aria-pressed={clusterCategory === tab.id}
+                    onClick={() => setClusterCategory(tab.id)}
+                    className={`rounded-md border px-2.5 py-1 font-mono text-[11px] transition-colors ${
+                      clusterCategory === tab.id
+                        ? 'border-blue-500 bg-blue-500/12 text-blue-700 dark:text-blue-300'
+                        : 'border-[#e3e7ed] dark:border-[#232936] text-neutral-600 dark:text-[#94a0b8] hover:border-neutral-400 dark:hover:border-[#2f3747]'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              {visibleClusters.length === 0 ? (
+                <p className="text-xs text-neutral-500 dark:text-[#8693ab]">
+                  No {clusterCategory} clusters detected in this investigation.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {visibleClusters.slice(0, 10).map((cluster) => {
+                    const meta = SEVERITY_META[cluster.level] ?? SEVERITY_META.UNKNOWN;
+                    return (
+                      <div
+                        key={cluster.id}
+                        className="rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f5f6f8] dark:bg-[#0a0c10] p-3.5 space-y-1.5"
                       >
-                        Inspect Line {cluster.sampleLines[0]} →
-                      </button>
-                    ) : (
-                      <span />
-                    )}
-                    <CopyButton
-                      text={cluster.sampleMessage}
-                      label="Copy"
-                      successMessage="Error pattern copied"
-                      onNotify={onNotify}
-                    />
-                  </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                          <span className={`font-semibold ${meta.textClass}`}>
+                            {cluster.level} · {cluster.count}x ({cluster.percentage}%)
+                          </span>
+                          <span className="text-neutral-500 dark:text-[#7a869e]">
+                            {cluster.isExactDuplicate && cluster.exactDuplicateCount
+                              ? `${cluster.exactDuplicateCount}× exact duplicate`
+                              : cluster.similarityGroup}
+                          </span>
+                        </div>
+                        <p className="font-mono text-xs text-neutral-800 dark:text-[#e6eaf2] break-words">
+                          {cluster.sampleMessage.slice(0, 160)}
+                        </p>
+                        <div className="flex items-center justify-between gap-2 pt-0.5">
+                          <div className="flex items-center gap-2">
+                            {cluster.sampleLines[0] ? (
+                              <button
+                                type="button"
+                                onClick={() => onInspectLine(cluster.sampleLines[0])}
+                                className="font-mono text-[11px] text-blue-600 dark:text-blue-400 hover:underline"
+                              >
+                                Inspect Line {cluster.sampleLines[0]} →
+                              </button>
+                            ) : null}
+                            {cluster.hasStackTrace && (
+                              <span className="font-mono text-[10px] text-neutral-500 dark:text-[#7a869e]">
+                                [stack trace]
+                              </span>
+                            )}
+                          </div>
+                          <CopyButton
+                            text={cluster.sampleMessage}
+                            label="Copy"
+                            successMessage="Error pattern copied"
+                            onNotify={onNotify}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-              );
-            })}
-          </div>
-        </CollapsibleSection>
-      )}
+              )}
+            </div>
+          </CollapsibleSection>
+        );
+      })()}
 
       {/* Recommendations */}
       <CollapsibleSection

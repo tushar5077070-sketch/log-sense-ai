@@ -4,6 +4,7 @@ import type {
   CausalityGraph,
   CausalityNode,
   CorrelationChain,
+  DuplicateSummary,
   ErrorCluster,
   LogLevel,
   ParsedLogEntry,
@@ -80,9 +81,16 @@ function buildTfIdfVectors(templates: string[]): Array<Map<string, number>> {
   });
 }
 
+function toSeverityCategory(level: LogLevel): 'critical' | 'error' | 'warning' {
+  if (level === 'CRITICAL' || level === 'FATAL') return 'critical';
+  if (level === 'ERROR') return 'error';
+  return 'warning';
+}
+
 /**
- * Groups recurring WARNING / ERROR / CRITICAL / FATAL entries into clusters
- * and applies TF-IDF cosine similarity to label related similarity families.
+ * Groups recurring WARNING / ERROR / CRITICAL / FATAL entries into clusters,
+ * tracks exact duplicate occurrences vs templated recurring patterns, separates
+ * warning/error/critical categories, and applies TF-IDF cosine similarity.
  */
 export function clusterErrorPatterns(entries: ParsedLogEntry[]): ErrorCluster[] {
   const problemEntries = entries.filter(
@@ -101,15 +109,20 @@ export function clusterErrorPatterns(entries: ParsedLogEntry[]): ErrorCluster[] 
     level: LogLevel;
     count: number;
     firstSeen: string | null;
+    firstSeenMs: number | null;
     lastSeen: string | null;
+    lastSeenMs: number | null;
     services: Set<string>;
     sampleLines: number[];
+    exactMessageCounts: Map<string, number>;
+    hasStackTrace: boolean;
   }
 
   const groups = new Map<string, TempGroup>();
 
   for (const entry of problemEntries) {
     const key = entry.normalizedMessage || entry.message;
+    const exactKey = entry.message.replace(/\s+/g, ' ').trim().toLowerCase();
     const existing = groups.get(key);
     if (!existing) {
       groups.set(key, {
@@ -118,18 +131,45 @@ export function clusterErrorPatterns(entries: ParsedLogEntry[]): ErrorCluster[] 
         level: entry.level,
         count: 1,
         firstSeen: entry.timestamp,
+        firstSeenMs: entry.timestampMs,
         lastSeen: entry.timestamp,
+        lastSeenMs: entry.timestampMs,
         services: new Set([entry.service]),
         sampleLines: [entry.lineNumber],
+        exactMessageCounts: new Map([[exactKey, 1]]),
+        hasStackTrace: Boolean(entry.stackTrace),
       });
     } else {
       existing.count += 1;
+      existing.exactMessageCounts.set(
+        exactKey,
+        (existing.exactMessageCounts.get(exactKey) ?? 0) + 1
+      );
       if (LEVEL_PRIORITY[entry.level] > LEVEL_PRIORITY[existing.level]) {
         existing.level = entry.level;
       }
+      if (entry.stackTrace) {
+        existing.hasStackTrace = true;
+      }
       if (entry.timestamp) {
-        if (!existing.firstSeen) existing.firstSeen = entry.timestamp;
-        existing.lastSeen = entry.timestamp;
+        if (
+          !existing.firstSeen ||
+          (entry.timestampMs !== null &&
+            existing.firstSeenMs !== null &&
+            entry.timestampMs < existing.firstSeenMs)
+        ) {
+          existing.firstSeen = entry.timestamp;
+          existing.firstSeenMs = entry.timestampMs;
+        }
+        if (
+          !existing.lastSeen ||
+          (entry.timestampMs !== null &&
+            existing.lastSeenMs !== null &&
+            entry.timestampMs > existing.lastSeenMs)
+        ) {
+          existing.lastSeen = entry.timestamp;
+          existing.lastSeenMs = entry.timestampMs;
+        }
       }
       existing.services.add(entry.service);
       if (existing.sampleLines.length < 12) {
@@ -143,17 +183,18 @@ export function clusterErrorPatterns(entries: ParsedLogEntry[]): ErrorCluster[] 
       b.count - a.count || LEVEL_PRIORITY[b.level] - LEVEL_PRIORITY[a.level]
   );
 
-  // Build TF-IDF vectors to assign similarity group labels
-  const vectors = buildTfIdfVectors(sortedGroups.map((g) => g.template));
+  // Build TF-IDF vectors on up to top 120 templates to stay responsive on large logs
+  const tfSlice = sortedGroups.slice(0, 120);
+  const vectors = buildTfIdfVectors(tfSlice.map((g) => g.template));
   const similarityLabels = new Array<string>(sortedGroups.length);
   let groupCounter = 1;
 
-  for (let i = 0; i < sortedGroups.length; i++) {
+  for (let i = 0; i < tfSlice.length; i++) {
     if (similarityLabels[i]) continue;
     const label = `Pattern Family ${groupCounter++}`;
     similarityLabels[i] = label;
 
-    for (let j = i + 1; j < sortedGroups.length; j++) {
+    for (let j = i + 1; j < tfSlice.length; j++) {
       if (similarityLabels[j]) continue;
       const sim = computeCosineSimilarity(vectors[i], vectors[j]);
       if (sim >= 0.68) {
@@ -162,24 +203,86 @@ export function clusterErrorPatterns(entries: ParsedLogEntry[]): ErrorCluster[] 
     }
   }
 
-  return sortedGroups.slice(0, 40).map((g, idx) => ({
-    id: `cluster-${idx + 1}`,
-    template: g.template,
-    sampleMessage: g.sampleMessage,
-    level: g.level,
-    count: g.count,
-    percentage: Number(((g.count / problemEntries.length) * 100).toFixed(1)),
-    firstSeen: g.firstSeen,
-    lastSeen: g.lastSeen,
-    services: Array.from(g.services),
-    sampleLines: g.sampleLines,
-    isRecurring: g.count >= 2,
-    similarityGroup: similarityLabels[idx],
-  }));
+  return sortedGroups.slice(0, 50).map((g, idx) => {
+    let maxExactCount = 0;
+    for (const cnt of g.exactMessageCounts.values()) {
+      if (cnt > maxExactCount) maxExactCount = cnt;
+    }
+    const isExactDuplicate = maxExactCount >= 2;
+    return {
+      id: `cluster-${idx + 1}`,
+      template: g.template,
+      sampleMessage: g.sampleMessage,
+      level: g.level,
+      severityCategory: toSeverityCategory(g.level),
+      count: g.count,
+      percentage: Number(((g.count / problemEntries.length) * 100).toFixed(1)),
+      firstSeen: g.firstSeen,
+      lastSeen: g.lastSeen,
+      services: Array.from(g.services),
+      sampleLines: g.sampleLines,
+      isRecurring: g.count >= 2,
+      isExactDuplicate,
+      exactDuplicateCount: isExactDuplicate ? maxExactCount : 0,
+      uniqueMessageCount: g.exactMessageCounts.size,
+      hasStackTrace: g.hasStackTrace,
+      similarityGroup: similarityLabels[idx] ?? `Pattern Family ${groupCounter++}`,
+    };
+  });
 }
 
 /**
- * Uses Z-score statistical outlier detection across time buckets to flag
+ * Summarizes exact duplicate failures vs recurring templated patterns across
+ * WARNING, ERROR, CRITICAL, and FATAL log entries.
+ */
+export function summarizeDuplicates(
+  entries: ParsedLogEntry[],
+  clusters: ErrorCluster[]
+): DuplicateSummary {
+  const problemEntries = entries.filter(
+    (e) =>
+      e.level === 'WARNING' ||
+      e.level === 'ERROR' ||
+      e.level === 'CRITICAL' ||
+      e.level === 'FATAL'
+  );
+
+  const exactCounts = new Map<string, number>();
+  const uniqueTemplates = new Set<string>();
+  for (const e of problemEntries) {
+    uniqueTemplates.add(e.normalizedMessage || e.message);
+    const exactKey = `${e.level}|${e.service}|${e.message.replace(/\s+/g, ' ').trim().toLowerCase()}`;
+    exactCounts.set(exactKey, (exactCounts.get(exactKey) ?? 0) + 1);
+  }
+
+  let exactDuplicateEvents = 0;
+  let exactDuplicateGroupCount = 0;
+  for (const cnt of exactCounts.values()) {
+    if (cnt >= 2) {
+      exactDuplicateGroupCount += 1;
+      exactDuplicateEvents += cnt - 1;
+    }
+  }
+
+  return {
+    totalFailureEvents: problemEntries.length,
+    uniqueFailureTemplates: uniqueTemplates.size,
+    recurringPatternCount: clusters.filter((c) => c.isRecurring).length,
+    exactDuplicateEvents,
+    exactDuplicateGroupCount,
+  };
+}
+
+function computeMedian(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+}
+
+/**
+ * Uses Z-score, Median Absolute Deviation (MAD), error-rate surge, and
+ * critical-burst heuristics across time (or line-range) buckets to flag
  * abnormal surges in error/critical frequency.
  */
 export function detectFrequencyAnomalies(
@@ -188,32 +291,74 @@ export function detectFrequencyAnomalies(
 ): AnomalySpike[] {
   if (timeSeries.length === 0) return [];
 
-  const errorRates = timeSeries.map((b) => b.errorCount + b.criticalCount);
-  const mean = errorRates.reduce((acc, v) => acc + v, 0) / Math.max(1, errorRates.length);
+  const errorCounts = timeSeries.map((b) => b.errorCount + b.criticalCount);
+  const mean = errorCounts.reduce((acc, v) => acc + v, 0) / Math.max(1, errorCounts.length);
   const variance =
-    errorRates.reduce((acc, v) => acc + (v - mean) ** 2, 0) / Math.max(1, errorRates.length);
+    errorCounts.reduce((acc, v) => acc + (v - mean) ** 2, 0) / Math.max(1, errorCounts.length);
   const stdDev = Math.sqrt(variance);
+
+  const median = computeMedian(errorCounts);
+  const mad = computeMedian(errorCounts.map((v) => Math.abs(v - median)));
+
+  const totalLogs = timeSeries.reduce((sum, b) => sum + b.totalCount, 0);
+  const totalFails = errorCounts.reduce((sum, v) => sum + v, 0);
+  const overallErrorRate = totalLogs > 0 ? (totalFails / totalLogs) * 100 : 0;
 
   return timeSeries.map((bucket) => {
     const combinedErrors = bucket.errorCount + bucket.criticalCount;
     const zScore = stdDev > 0 ? Number(((combinedErrors - mean) / stdDev).toFixed(2)) : 0;
-    const isAnomaly =
-      (zScore >= 1.5 && combinedErrors >= 3) ||
-      (mean > 0 && combinedErrors >= Math.max(4, mean * 2.4));
+    const modZScore = mad > 0 ? (0.6745 * (combinedErrors - median)) / mad : 0;
+    const errorRatePercent =
+      bucket.totalCount > 0
+        ? Number(((combinedErrors / bucket.totalCount) * 100).toFixed(1))
+        : 0;
 
-    // Find top error template inside this bucket's time window
+    let anomalyReason: string | undefined;
+    if (zScore >= 1.5 && combinedErrors >= 3) {
+      anomalyReason = `Error count (${combinedErrors}) is ${zScore.toFixed(1)}σ above baseline mean (${mean.toFixed(1)})`;
+    } else if (modZScore >= 3.5 && combinedErrors >= 3) {
+      anomalyReason = `Robust spike: ${combinedErrors} failures vs median ${median.toFixed(1)}`;
+    } else if (mean > 0 && combinedErrors >= Math.max(4, mean * 2.4)) {
+      anomalyReason = `Volume surge: ${combinedErrors} failures (${(combinedErrors / mean).toFixed(1)}× baseline)`;
+    } else if (
+      bucket.criticalCount >= 2 &&
+      median <= 1 &&
+      combinedErrors > mean
+    ) {
+      anomalyReason = `Critical burst: ${bucket.criticalCount} critical/fatal events concentrated in window`;
+    } else if (
+      bucket.totalCount >= 5 &&
+      combinedErrors >= 3 &&
+      overallErrorRate > 0 &&
+      errorRatePercent >= Math.max(50, overallErrorRate * 2.5)
+    ) {
+      anomalyReason = `Elevated error rate (${errorRatePercent}% vs ${overallErrorRate.toFixed(1)}% average)`;
+    }
+
+    const isAnomaly = Boolean(anomalyReason);
+
+    // Find top error template inside this bucket's time window OR positional line range
     let topErrorTemplate: string | null = null;
     if (combinedErrors > 0) {
       const startMs = Date.parse(bucket.startTime);
       const endMs = Date.parse(bucket.endTime);
+      const lineStartMatch = bucket.startTime.match(/^Line\s+(\d+)$/i);
+      const lineEndMatch = bucket.endTime.match(/^Line\s+(\d+)$/i);
       const counts = new Map<string, number>();
 
       for (const e of entries) {
         if (e.level !== 'ERROR' && e.level !== 'CRITICAL' && e.level !== 'FATAL') continue;
+        let inBucket = false;
         if (!Number.isNaN(startMs) && !Number.isNaN(endMs) && e.timestampMs !== null) {
-          if (e.timestampMs >= startMs && e.timestampMs <= endMs) {
-            counts.set(e.normalizedMessage, (counts.get(e.normalizedMessage) ?? 0) + 1);
-          }
+          inBucket = e.timestampMs >= startMs && e.timestampMs <= endMs;
+        } else if (lineStartMatch && lineEndMatch) {
+          inBucket =
+            e.lineNumber >= Number(lineStartMatch[1]) &&
+            e.lineNumber <= Number(lineEndMatch[1]);
+        }
+        if (inBucket) {
+          const tpl = e.normalizedMessage || e.message;
+          counts.set(tpl, (counts.get(tpl) ?? 0) + 1);
         }
       }
 
@@ -237,6 +382,8 @@ export function detectFrequencyAnomalies(
       zScore,
       isAnomaly,
       topErrorTemplate,
+      errorRatePercent,
+      anomalyReason,
     };
   });
 }

@@ -19,8 +19,41 @@ interface FilePreviewMeta {
   name: string;
   sizeBytes: number;
   ext: string;
+  detectedFormat: string;
   estimatedLines: number;
   sampleLines: string[];
+}
+
+const SUPPORTED_EXTS = ['log', 'txt', 'csv', 'json', 'jsonl', 'ndjson'];
+
+function detectPreviewFormat(text: string, ext: string): string {
+  const sample = text.replace(/^\uFEFF/, '').trimStart();
+  if (!sample) return ext.toUpperCase();
+  if (sample.startsWith('[')) return 'JSON Array';
+  const firstLines = sample.split(/\r?\n/).filter((l) => l.trim().length > 0).slice(0, 5);
+  if (firstLines.length > 0 && firstLines.every((l) => l.trim().startsWith('{') && l.trim().endsWith('}'))) {
+    return 'JSON Lines (NDJSON)';
+  }
+  if (sample.startsWith('{') && (ext === 'json' || firstLines.length > 1)) {
+    return 'Structured JSON';
+  }
+  if (ext === 'csv') return 'CSV Telemetry';
+  if (firstLines.length >= 2) {
+    const header = firstLines[0].toLowerCase();
+    if (header.includes(',') && (header.includes('timestamp') || header.includes('level') || header.includes('message'))) {
+      return 'CSV Telemetry';
+    }
+  }
+  if (firstLines.some((l) => /^<\d{1,3}>1\s+\d{4}-\d{2}-\d{2}T|^[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+/.test(l))) {
+    return 'Syslog';
+  }
+  if (firstLines.some((l) => /^\S+\s+\S+\s+\S+\s+\[\d{1,2}\/[A-Za-z]{3}\/\d{4}:/.test(l))) {
+    return 'Web Access (CLF)';
+  }
+  if (firstLines.some((l) => /\b(level|ts|time|msg)=\S+/.test(l))) {
+    return 'Logfmt';
+  }
+  return ext === 'txt' ? 'Plain Text Log' : 'Application Text Log';
 }
 
 export function UploadView({
@@ -53,8 +86,10 @@ export function UploadView({
   const validateAndSelectFile = (file: File) => {
     setLocalError(null);
     const ext = file.name.toLowerCase().split('.').pop() ?? '';
-    if (!['log', 'txt', 'csv'].includes(ext)) {
-      setLocalError('Unsupported format. Please select a .log, .txt, or .csv file.');
+    if (!SUPPORTED_EXTS.includes(ext)) {
+      setLocalError(
+        `Unsupported format (.${ext || 'unknown'}). Please select a .log, .txt, .csv, .json, .jsonl, or .ndjson file.`
+      );
       setSelectedFile(null);
       setFilePreview(null);
       return;
@@ -72,12 +107,21 @@ export function UploadView({
       return;
     }
 
-    setSelectedFile(file);
-
     const slice = file.slice(0, 128 * 1024);
-    const reader = new FileReader();
-    reader.onload = () => {
-      const text = typeof reader.result === 'string' ? reader.result : '';
+    const binReader = new FileReader();
+    binReader.onload = () => {
+      const buf = binReader.result instanceof ArrayBuffer ? new Uint8Array(binReader.result) : null;
+      if (buf && buf.includes(0)) {
+        setLocalError(
+          'Binary files are not supported. Please select a UTF-8 text or structured JSON log file.'
+        );
+        setSelectedFile(null);
+        setFilePreview(null);
+        return;
+      }
+
+      setSelectedFile(file);
+      const text = buf ? new TextDecoder('utf-8', { fatal: false }).decode(buf) : '';
       const lines = text
         .replace(/\r\n/g, '\n')
         .split('\n')
@@ -92,11 +136,12 @@ export function UploadView({
         name: file.name,
         sizeBytes: file.size,
         ext: ext.toUpperCase(),
+        detectedFormat: detectPreviewFormat(text, ext),
         estimatedLines,
         sampleLines: lines.slice(0, 6).map((l) => l.slice(0, 180)),
       });
     };
-    reader.readAsText(slice);
+    binReader.readAsArrayBuffer(slice);
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
@@ -110,7 +155,7 @@ export function UploadView({
     <div className="space-y-5">
       <PageHeader
         title="Upload application logs"
-        description="Supports .log, .txt, and .csv files up to 15 MB. Opens the incident timeline automatically once parsing and root cause analysis finish."
+        description="Supports .log, .txt, .csv, .json, .jsonl, and .ndjson files up to 15 MB. Automatically detects log format, extracts structured fields, and opens the incident timeline."
       />
 
       {loading && progress && <AnalysisProgressPanel progress={progress} />}
@@ -179,7 +224,7 @@ export function UploadView({
                   Drop a log file here
                 </p>
                 <p className="mt-1 text-xs text-neutral-600 dark:text-[#94a0b8]">
-                  JSON-lines, syslog, CSV, and multi-line stack traces supported
+                  Plain text, JSON arrays/objects, JSON-lines, syslog, logfmt, CLF, CSV, and stack traces
                 </p>
                 <button
                   type="button"
@@ -192,7 +237,7 @@ export function UploadView({
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".log,.txt,.csv"
+                  accept=".log,.txt,.csv,.json,.jsonl,.ndjson"
                   className="sr-only"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
@@ -213,7 +258,7 @@ export function UploadView({
                           {filePreview.name}
                         </p>
                         <p className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#8693ab]">
-                          {filePreview.ext} · {(filePreview.sizeBytes / 1024).toFixed(1)} KB · ~
+                          {filePreview.detectedFormat} · {(filePreview.sizeBytes / 1024).toFixed(1)} KB · ~
                           {filePreview.estimatedLines.toLocaleString()} lines
                         </p>
                       </div>

@@ -184,6 +184,11 @@ export function ErrorTrendChart({
                         </span>
                       )}
                     </div>
+                    {anomaly?.anomalyReason && (
+                      <div className="mt-1 max-w-[220px] whitespace-normal text-[10px] font-sans leading-snug text-red-600 dark:text-red-300">
+                        {anomaly.anomalyReason}
+                      </div>
+                    )}
                     {onSelectBucket && (
                       <div className="mt-1 text-[10px] font-sans text-blue-600 dark:text-blue-400">
                         {isSelected ? 'Click to clear window' : 'Click to inspect window →'}

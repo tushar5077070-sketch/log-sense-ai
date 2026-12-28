@@ -209,7 +209,7 @@ export function LogExplorerView({
       if (hasFrom && (entry.timestampMs === null || entry.timestampMs < fromMs)) return false;
       if (hasTo && (entry.timestampMs === null || entry.timestampMs > toMs)) return false;
       if (q) {
-        const hay = `${entry.lineNumber} ${entry.service} ${entry.level} ${entry.message} ${entry.traceId ?? ''} ${entry.raw}`.toLowerCase();
+        const hay = `${entry.lineNumber} ${entry.service} ${entry.level} ${entry.message} ${entry.traceId ?? ''} ${entry.errorCode ?? ''} ${entry.sourceFormat ?? ''} ${entry.parseWarning ?? ''} ${entry.raw}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -447,7 +447,7 @@ export function LogExplorerView({
     <div className="space-y-4">
       <PageHeader
         title="Log Explorer"
-        description={`${filteredEntries.length.toLocaleString()} matching entries in ${investigation.fileName}${levelFilter === 'INFO' ? ' (includes INFO & DEBUG)' : ''}${levelFilter === 'CRITICAL' ? ' (includes CRITICAL & FATAL)' : ''}. Press / to search.`}
+        description={`${filteredEntries.length.toLocaleString()} matching entries in ${investigation.fileName}${investigation.summary.formatDetection ? ` (${investigation.summary.formatDetection.label})` : ''}${levelFilter === 'INFO' ? ' (includes INFO & DEBUG)' : ''}${levelFilter === 'CRITICAL' ? ' (includes CRITICAL & FATAL)' : ''}. Press / to search.`}
         actions={
           <>
             {errorEntries.length > 0 && (
@@ -473,6 +473,25 @@ export function LogExplorerView({
           </>
         }
       />
+
+      {(investigation.summary.isTruncated ||
+        investigation.summary.compactedFromCount ||
+        investigation.summary.malformedLineCount > 0) && (
+        <div
+          role="status"
+          className="rounded-md border border-amber-500/35 bg-amber-500/10 px-4 py-2 font-mono text-[11px] text-amber-800 dark:text-amber-200"
+        >
+          {investigation.summary.isTruncated && investigation.summary.truncatedLineCount
+            ? `Line limit reached: ${investigation.summary.truncatedLineCount.toLocaleString()} trailing line(s) not parsed. `
+            : ''}
+          {investigation.summary.compactedFromCount && investigation.summary.storedEntryCount
+            ? `Stored ${investigation.summary.storedEntryCount.toLocaleString()} of ${investigation.summary.compactedFromCount.toLocaleString()} entries (all failures prioritized). `
+            : ''}
+          {investigation.summary.malformedLineCount > 0
+            ? `${investigation.summary.malformedLineCount} malformed/unstructured line(s) preserved verbatim with parse warnings.`
+            : ''}
+        </div>
+      )}
 
       {/* Search, Filters & View Toggle */}
       <div className="rounded-lg border border-[#e3e7ed] dark:border-[#232936] bg-white dark:bg-[#10131a] p-4 space-y-3">
@@ -864,7 +883,11 @@ export function LogExplorerView({
                             ) : (
                               <ChevronRight className="h-3.5 w-3.5" />
                             )}
-                            <span>{entry.lineNumber}</span>
+                            <span>
+                              {entry.endLineNumber && entry.endLineNumber > entry.lineNumber
+                                ? `${entry.lineNumber}–${entry.endLineNumber}`
+                                : entry.lineNumber}
+                            </span>
                           </button>
                         </td>
                         <td className="px-3 py-2 tabular-nums text-neutral-500 dark:text-[#8693ab] whitespace-nowrap">
@@ -896,9 +919,19 @@ export function LogExplorerView({
                               searchQuery={searchQuery}
                               searchRegex={searchRegex}
                             />
+                            {entry.errorCode && !isExpanded && (
+                              <span className="ml-2 font-mono text-[10px] font-medium text-orange-700 dark:text-orange-300">
+                                [{entry.errorCode}]
+                              </span>
+                            )}
                             {entry.stackTrace && !isExpanded && (
                               <span className="ml-2 font-sans text-[10px] font-medium text-neutral-500 dark:text-[#7a869e]">
                                 [stack trace]
+                              </span>
+                            )}
+                            {entry.parseWarning && !isExpanded && (
+                              <span className="ml-2 font-sans text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                [parse warning]
                               </span>
                             )}
                           </button>
@@ -917,6 +950,22 @@ export function LogExplorerView({
                                       {entry.service}
                                     </button>
                                   </span>
+                                  {entry.errorCode && (
+                                    <span>
+                                      Code:{' '}
+                                      <span className="font-semibold text-orange-700 dark:text-orange-300">
+                                        {entry.errorCode}
+                                      </span>
+                                    </span>
+                                  )}
+                                  {entry.sourceFormat && (
+                                    <span>
+                                      Format:{' '}
+                                      <span className="text-neutral-800 dark:text-[#e6eaf2]">
+                                        {entry.sourceFormat}
+                                      </span>
+                                    </span>
+                                  )}
                                   {entry.traceId && (
                                     <span>
                                       Trace ID:{' '}
@@ -962,6 +1011,12 @@ export function LogExplorerView({
                                   )}
                                 </div>
                               </div>
+
+                              {entry.parseWarning && (
+                                <p className="font-mono text-[11px] text-amber-700 dark:text-amber-300">
+                                  Parse warning: {entry.parseWarning}
+                                </p>
+                              )}
 
                               {settings.showNormalizedTemplates && entry.normalizedMessage && (
                                 <div>

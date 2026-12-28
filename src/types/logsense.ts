@@ -7,17 +7,62 @@ export type LogLevel =
   | 'FATAL'
   | 'UNKNOWN';
 
+export type LogFormatType =
+  | 'log'
+  | 'txt'
+  | 'csv'
+  | 'json-lines'
+  | 'json-array'
+  | 'json-object'
+  | 'logfmt'
+  | 'syslog'
+  | 'clf'
+  | 'mixed';
+
+export type SeverityCategory = 'critical' | 'error' | 'warning' | 'healthy' | 'unknown';
+
+export interface FormatDetectionResult {
+  format: LogFormatType;
+  label: string;
+  confidence: number;
+  mixedFormats?: Array<{ format: LogFormatType; count: number }>;
+}
+
+export interface DuplicateSummary {
+  totalFailureEvents: number;
+  uniqueFailureTemplates: number;
+  recurringPatternCount: number;
+  exactDuplicateEvents: number;
+  exactDuplicateGroupCount: number;
+}
+
+export interface SeverityCategoryCounts {
+  critical: number;
+  error: number;
+  warning: number;
+  healthy: number;
+  unknown: number;
+}
+
 export interface ParsedLogEntry {
   lineNumber: number;
+  endLineNumber?: number;
   timestamp: string | null;
   timestampMs: number | null;
   level: LogLevel;
+  levelSource?: 'explicit' | 'inferred' | 'missing';
   service: string;
+  serviceSource?: 'explicit' | 'inferred' | 'missing';
   traceId: string | null;
+  errorCode?: string | null;
   message: string;
   normalizedMessage: string;
   raw: string;
   stackTrace?: string;
+  sourceFormat?: LogFormatType;
+  isMalformed?: boolean;
+  parseWarning?: string;
+  metadata?: Record<string, string | number | boolean>;
 }
 
 export interface SeverityCounts {
@@ -46,6 +91,7 @@ export interface ErrorCluster {
   template: string;
   sampleMessage: string;
   level: LogLevel;
+  severityCategory?: 'critical' | 'error' | 'warning';
   count: number;
   percentage: number;
   firstSeen: string | null;
@@ -53,6 +99,10 @@ export interface ErrorCluster {
   services: string[];
   sampleLines: number[];
   isRecurring: boolean;
+  isExactDuplicate?: boolean;
+  exactDuplicateCount?: number;
+  uniqueMessageCount?: number;
+  hasStackTrace?: boolean;
   similarityGroup: string;
 }
 
@@ -67,6 +117,8 @@ export interface AnomalySpike {
   zScore: number;
   isAnomaly: boolean;
   topErrorTemplate: string | null;
+  errorRatePercent?: number;
+  anomalyReason?: string;
 }
 
 export interface PrecedingEvent {
@@ -137,6 +189,9 @@ export interface LogSummaryStats {
   totalEntries: number;
   totalRawLines: number;
   severityCounts: SeverityCounts;
+  severityCategories?: SeverityCategoryCounts;
+  duplicateSummary?: DuplicateSummary;
+  formatDetection?: FormatDetectionResult;
   errorRatePercent: number;
   timeRange: {
     start: string | null;
@@ -151,6 +206,12 @@ export interface LogSummaryStats {
     message: string;
   } | null;
   malformedLineCount: number;
+  truncatedLineCount?: number;
+  isTruncated?: boolean;
+  storedEntryCount?: number;
+  compactedFromCount?: number;
+  missingServiceCount?: number;
+  missingTimestampCount?: number;
 }
 
 export interface ChatMessage {

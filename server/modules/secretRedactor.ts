@@ -47,14 +47,27 @@ const SECRET_PATTERNS: SecretPattern[] = [
     replacement: '$1[REDACTED_PASSWORD]$3',
   },
   {
+    label: 'JSON Credential Field',
+    regex: /("(?:password|passwd|pwd|secret|api_?key|access_?token|refresh_?token|auth_?token|private_?key|client_?secret|authorization|x-api-key|x-auth-token)"\s*:\s*)"((?:\\.|[^"\\])*)"/gi,
+    replacement: '$1"[REDACTED]"',
+  },
+  {
     label: 'Key-Value Credential',
-    regex: /\b(password|passwd|pwd|secret|api_key|apikey|access_token|refresh_token|auth_token|private_key|client_secret)\s*([=:])\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi,
-    replacement: '$1$2[REDACTED]',
+    regex: /\b(password|passwd|pwd|secret|api_key|apikey|access_token|refresh_token|auth_token|private_key|client_secret)\s*([=:])\s*("[^"]*"|'[^']*'|[^\s,;}]+)/gi,
+    replacement: (_match, key, sep, val) => {
+      if (val.startsWith('"') && val.endsWith('"')) return `${key}${sep}"[REDACTED]"`;
+      if (val.startsWith("'") && val.endsWith("'")) return `${key}${sep}'[REDACTED]'`;
+      return `${key}${sep}[REDACTED]`;
+    },
   },
   {
     label: 'Authorization Header',
-    regex: /\b(authorization|x-api-key|x-auth-token)\s*([=:])\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi,
-    replacement: '$1$2[REDACTED]',
+    regex: /\b(authorization|x-api-key|x-auth-token)\s*([=:])\s*("[^"]*"|'[^']*'|[^\s,;}]+)/gi,
+    replacement: (_match, key, sep, val) => {
+      if (val.startsWith('"') && val.endsWith('"')) return `${key}${sep}"[REDACTED]"`;
+      if (val.startsWith("'") && val.endsWith("'")) return `${key}${sep}'[REDACTED]'`;
+      return `${key}${sep}[REDACTED]`;
+    },
   },
 ];
 

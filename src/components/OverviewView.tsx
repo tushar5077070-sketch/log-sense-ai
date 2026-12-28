@@ -73,8 +73,9 @@ export function OverviewView({
             </h2>
             <p className="text-sm leading-relaxed text-neutral-600 dark:text-[#94a0b8]">
               Upload a <span className="font-mono text-neutral-900 dark:text-white">.log</span>,{' '}
-              <span className="font-mono text-neutral-900 dark:text-white">.txt</span>, or{' '}
-              <span className="font-mono text-neutral-900 dark:text-white">.csv</span> file to
+              <span className="font-mono text-neutral-900 dark:text-white">.txt</span>,{' '}
+              <span className="font-mono text-neutral-900 dark:text-white">.csv</span>, or{' '}
+              <span className="font-mono text-neutral-900 dark:text-white">.json / .jsonl</span> file to
               populate error trends, service health, incident timelines, and AI-assisted root cause analysis.
             </p>
           </div>
@@ -257,12 +258,36 @@ export function OverviewView({
                 <HealthIcon className="h-3.5 w-3.5" />
                 {healthHeadline.label}
               </span>
+              {summary.formatDetection && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono text-neutral-700 dark:text-[#c7d0e0]">
+                    {summary.formatDetection.label}
+                  </span>
+                </>
+              )}
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">{summary.timeRange.durationLabel}</span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">
                 Confidence {rootCauseReport.confidence.score}% ({rootCauseReport.confidence.level})
               </span>
+              {summary.duplicateSummary && summary.duplicateSummary.exactDuplicateEvents > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums text-amber-700 dark:text-amber-300">
+                    {summary.duplicateSummary.exactDuplicateEvents} duplicate{summary.duplicateSummary.exactDuplicateEvents === 1 ? '' : 's'}
+                  </span>
+                </>
+              )}
+              {summary.malformedLineCount > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums text-neutral-600 dark:text-[#94a0b8]">
+                    {summary.malformedLineCount} parse warning{summary.malformedLineCount === 1 ? '' : 's'}
+                  </span>
+                </>
+              )}
               {redaction.redactionCount > 0 && (
                 <>
                   <span aria-hidden="true">·</span>
@@ -273,6 +298,16 @@ export function OverviewView({
                 </>
               )}
             </div>
+            {(summary.isTruncated || summary.compactedFromCount) && (
+              <p className="text-[11px] font-mono text-amber-700 dark:text-amber-300">
+                {summary.isTruncated && summary.truncatedLineCount
+                  ? `Parsed first ${(summary.totalRawLines - summary.truncatedLineCount).toLocaleString()} lines (${summary.truncatedLineCount.toLocaleString()} beyond cap). `
+                  : ''}
+                {summary.compactedFromCount && summary.storedEntryCount
+                  ? `History retains ${summary.storedEntryCount.toLocaleString()} of ${summary.compactedFromCount.toLocaleString()} entries (all failures prioritized).`
+                  : ''}
+              </p>
+            )}
             <h2 className="font-display text-base font-semibold text-neutral-900 dark:text-white">
               {rootCauseReport.probableRootCause}
             </h2>

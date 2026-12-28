@@ -66,7 +66,9 @@ export function buildInvestigationPdfBuffer(
     // 1. Project & File Metadata
     addSectionHeading('1. Investigation & File Metadata');
     doc.text(`File Name: ${record.fileName}`);
-    doc.text(`Format & Size: ${record.fileFormat.toUpperCase()} · ${formatBytes(record.fileSizeBytes)}`);
+    doc.text(
+      `Format & Size: ${summary.formatDetection?.label ?? record.fileFormat.toUpperCase()} · ${formatBytes(record.fileSizeBytes)}`
+    );
     doc.text(`Investigation ID: ${record.id}`);
     doc.text(`Analyzed At: ${new Date(record.createdAt).toUTCString()}`);
     doc.text(
@@ -86,8 +88,23 @@ export function buildInvestigationPdfBuffer(
     doc.text(`Total Parsed Entries: ${summary.totalEntries} (Raw lines: ${summary.totalRawLines})`);
     doc.text(`Overall Error Rate: ${summary.errorRatePercent}%`);
     doc.text(
-      `Severity Breakdown — FATAL: ${summary.severityCounts.FATAL} | CRITICAL: ${summary.severityCounts.CRITICAL} | ERROR: ${summary.severityCounts.ERROR} | WARNING: ${summary.severityCounts.WARNING} | INFO: ${summary.severityCounts.INFO} | DEBUG: ${summary.severityCounts.DEBUG}`
+      `Severity Breakdown — FATAL: ${summary.severityCounts.FATAL} | CRITICAL: ${summary.severityCounts.CRITICAL} | ERROR: ${summary.severityCounts.ERROR} | WARNING: ${summary.severityCounts.WARNING} | INFO: ${summary.severityCounts.INFO} | DEBUG: ${summary.severityCounts.DEBUG} | UNKNOWN: ${summary.severityCounts.UNKNOWN}`
     );
+    if (summary.duplicateSummary) {
+      doc.text(
+        `Deduplication — Exact duplicate events: ${summary.duplicateSummary.exactDuplicateEvents} across ${summary.duplicateSummary.exactDuplicateGroupCount} group(s) | Recurring pattern templates: ${summary.duplicateSummary.recurringPatternCount}`
+      );
+    }
+    if (summary.isTruncated && summary.truncatedLineCount) {
+      doc.text(
+        `Notice: Input exceeded the line cap; ${summary.truncatedLineCount.toLocaleString()} trailing line(s) were not parsed.`
+      );
+    }
+    if (summary.malformedLineCount > 0) {
+      doc.text(
+        `Parse Warnings: ${summary.malformedLineCount} malformed/unstructured line(s) preserved verbatim for inspection.`
+      );
+    }
     if (summary.firstFailure) {
       doc.moveDown(0.3);
       doc

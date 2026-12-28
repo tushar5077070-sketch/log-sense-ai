@@ -6,7 +6,61 @@ import type {
   InvestigationListItem,
   InvestigationRecord,
   InvestigationStatus,
+  ParsedLogEntry,
 } from '../../src/types/logsense.ts';
+
+const MAX_STORED_ENTRIES = 5000;
+
+/**
+ * Retains all important failure entries (FATAL, CRITICAL, ERROR, WARNING, UNKNOWN)
+ * before sampling INFO/DEBUG entries when an investigation exceeds SQLite storage cap,
+ * ensuring critical log lines are never silently discarded.
+ */
+function compactEntriesForStorage(entries: ParsedLogEntry[]): {
+  stored: ParsedLogEntry[];
+  compactedFromCount: number;
+} {
+  if (entries.length <= MAX_STORED_ENTRIES) {
+    return { stored: entries, compactedFromCount: 0 };
+  }
+
+  const criticalOrError = entries.filter(
+    (e) => e.level === 'FATAL' || e.level === 'CRITICAL' || e.level === 'ERROR'
+  );
+  const warningOrUnknown = entries.filter(
+    (e) => e.level === 'WARNING' || e.level === 'UNKNOWN' || e.isMalformed
+  );
+  const routine = entries.filter(
+    (e) =>
+      e.level !== 'FATAL' &&
+      e.level !== 'CRITICAL' &&
+      e.level !== 'ERROR' &&
+      e.level !== 'WARNING' &&
+      e.level !== 'UNKNOWN' &&
+      !e.isMalformed
+  );
+
+  const selected = new Map<number, ParsedLogEntry>();
+  for (const e of criticalOrError) {
+    if (selected.size >= MAX_STORED_ENTRIES) break;
+    selected.set(e.lineNumber, e);
+  }
+  for (const e of warningOrUnknown) {
+    if (selected.size >= MAX_STORED_ENTRIES) break;
+    selected.set(e.lineNumber, e);
+  }
+  const remaining = MAX_STORED_ENTRIES - selected.size;
+  if (remaining > 0 && routine.length > 0) {
+    const step = routine.length / remaining;
+    for (let i = 0; i < remaining; i++) {
+      const candidate = routine[Math.min(routine.length - 1, Math.floor(i * step))];
+      selected.set(candidate.lineNumber, candidate);
+    }
+  }
+
+  const stored = Array.from(selected.values()).sort((a, b) => a.lineNumber - b.lineNumber);
+  return { stored, compactedFromCount: entries.length };
+}
 
 function resolveWritableDataDir(): string {
   const primary = path.resolve(process.cwd(), 'data');
@@ -83,14 +137,21 @@ function getDb(): DatabaseSync {
 
 /**
  * Persists a completed investigation record into SQLite.
- * Caps stored raw log entries at 3,000 lines in SQLite payload to keep history fast.
+ * Preserves all failure entries when compacting large logs (>5,000 entries)
+ * and records storage counts explicitly in summary metadata.
  */
 export function saveInvestigation(record: InvestigationRecord): void {
   const db = getDb();
+  const { stored, compactedFromCount } = compactEntriesForStorage(record.logEntries);
   const compactRecord: InvestigationRecord = {
     ...record,
     status: record.status ?? 'investigating',
-    logEntries: record.logEntries.slice(0, 3000),
+    summary: {
+      ...record.summary,
+      storedEntryCount: stored.length,
+      compactedFromCount: compactedFromCount > 0 ? compactedFromCount : undefined,
+    },
+    logEntries: stored,
     chatMessages: [],
   };
 
@@ -229,9 +290,15 @@ export function updateInvestigationStatus(
   const stmt = db.prepare(
     `UPDATE investigations SET status = ?, payload_json = ? WHERE id = ?`
   );
+  const { stored, compactedFromCount } = compactEntriesForStorage(updated.logEntries);
   const compact: InvestigationRecord = {
     ...updated,
-    logEntries: updated.logEntries.slice(0, 3000),
+    summary: {
+      ...updated.summary,
+      storedEntryCount: stored.length,
+      compactedFromCount: compactedFromCount > 0 ? compactedFromCount : undefined,
+    },
+    logEntries: stored,
     chatMessages: [],
   };
   stmt.run(status, JSON.stringify(compact), id);

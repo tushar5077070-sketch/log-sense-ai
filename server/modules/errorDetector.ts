@@ -1,6 +1,9 @@
 import type {
+  DuplicateSummary,
+  FormatDetectionResult,
   LogSummaryStats,
   ParsedLogEntry,
+  SeverityCategoryCounts,
   SeverityCounts,
   TimeSeriesBucket,
 } from '../../src/types/logsense.ts';
@@ -30,14 +33,23 @@ function formatBucketLabel(ms: number, useSeconds: boolean, useDate: boolean): s
   return useSeconds ? `${hh}:${mm}:${ss}` : `${hh}:${mm}`;
 }
 
+export interface AnalyzeMetricsExtras {
+  formatDetection?: FormatDetectionResult;
+  truncatedLineCount?: number;
+  isTruncated?: boolean;
+  duplicateSummary?: DuplicateSummary;
+}
+
 /**
- * Computes severity totals, service breakdowns, first failure markers,
- * and adaptive time-series buckets for error trend visualizations.
+ * Computes severity totals, strict category separation (critical vs error vs warning),
+ * missing-field counts, service breakdowns, first failure markers, and adaptive
+ * time-series buckets for error trend visualizations.
  */
 export function analyzeLogMetrics(
   entries: ParsedLogEntry[],
   totalRawLines: number,
-  malformedLineCount: number
+  malformedLineCount: number,
+  extras?: AnalyzeMetricsExtras
 ): {
   summary: LogSummaryStats;
   timeSeries: TimeSeriesBucket[];
@@ -54,23 +66,37 @@ export function analyzeLogMetrics(
 
   const serviceMap = new Map<string, { count: number; errorCount: number }>();
   let firstFailure: LogSummaryStats['firstFailure'] = null;
+  let firstFailureMs: number | null = null;
+  let missingServiceCount = 0;
+  let missingTimestampCount = 0;
   const timedEntries: Array<ParsedLogEntry & { timestampMs: number }> = [];
 
   for (const entry of entries) {
     severityCounts[entry.level] += 1;
+
+    if (entry.serviceSource === 'missing' || entry.service === 'unknown') {
+      missingServiceCount += 1;
+    }
+    if (entry.timestampMs === null) {
+      missingTimestampCount += 1;
+    }
 
     const svcStats = serviceMap.get(entry.service) ?? { count: 0, errorCount: 0 };
     svcStats.count += 1;
     const isErr = entry.level === 'ERROR' || entry.level === 'CRITICAL' || entry.level === 'FATAL';
     if (isErr) {
       svcStats.errorCount += 1;
-      if (!firstFailure) {
+      const isEarlier =
+        !firstFailure ||
+        (entry.timestampMs !== null && firstFailureMs !== null && entry.timestampMs < firstFailureMs);
+      if (isEarlier) {
         firstFailure = {
           lineNumber: entry.lineNumber,
           timestamp: entry.timestamp,
           level: entry.level,
           message: entry.message.slice(0, 240),
         };
+        firstFailureMs = entry.timestampMs;
       }
     }
     serviceMap.set(entry.service, svcStats);
@@ -80,7 +106,15 @@ export function analyzeLogMetrics(
     }
   }
 
-  const totalErrorCount = severityCounts.ERROR + severityCounts.CRITICAL + severityCounts.FATAL;
+  const severityCategories: SeverityCategoryCounts = {
+    critical: severityCounts.CRITICAL + severityCounts.FATAL,
+    error: severityCounts.ERROR,
+    warning: severityCounts.WARNING,
+    healthy: severityCounts.INFO + severityCounts.DEBUG,
+    unknown: severityCounts.UNKNOWN,
+  };
+
+  const totalErrorCount = severityCategories.error + severityCategories.critical;
   const errorRatePercent =
     entries.length > 0 ? Number(((totalErrorCount / entries.length) * 100).toFixed(1)) : 0;
 
@@ -162,11 +196,18 @@ export function analyzeLogMetrics(
       totalEntries: entries.length,
       totalRawLines,
       severityCounts,
+      severityCategories,
+      duplicateSummary: extras?.duplicateSummary,
+      formatDetection: extras?.formatDetection,
       errorRatePercent,
       timeRange: { start, end, durationLabel },
       services,
       firstFailure,
       malformedLineCount,
+      truncatedLineCount: extras?.truncatedLineCount ?? 0,
+      isTruncated: extras?.isTruncated ?? false,
+      missingServiceCount,
+      missingTimestampCount,
     },
     timeSeries,
   };

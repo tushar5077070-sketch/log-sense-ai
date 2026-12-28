@@ -75,7 +75,9 @@ export function EventContextPanel({
               ·
             </span>
             <span className="tabular-nums text-neutral-800 dark:text-white">
-              Line {entry.lineNumber}
+              {entry.endLineNumber && entry.endLineNumber > entry.lineNumber
+                ? `Lines ${entry.lineNumber}–${entry.endLineNumber}`
+                : `Line ${entry.lineNumber}`}
             </span>
             <span className="text-neutral-400 dark:text-neutral-600" aria-hidden="true">
               ·
@@ -83,10 +85,21 @@ export function EventContextPanel({
             <span className="truncate text-neutral-600 dark:text-[#94a0b8]">
               {entry.service}
             </span>
+            {entry.sourceFormat && (
+              <>
+                <span className="text-neutral-400 dark:text-neutral-600" aria-hidden="true">
+                  ·
+                </span>
+                <span className="text-neutral-500 dark:text-[#7a869e]">
+                  {entry.sourceFormat}
+                </span>
+              </>
+            )}
           </div>
           <p className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#7a869e]">
             {formatTimestamp(entry.timestamp, settings.timestampFormat)}
             {entry.traceId ? ` · trace ${entry.traceId}` : ''}
+            {entry.errorCode ? ` · ${entry.errorCode}` : ''}
           </p>
         </div>
 
@@ -196,6 +209,39 @@ export function EventContextPanel({
             <pre className="max-h-52 overflow-auto whitespace-pre-wrap break-words rounded-md border border-red-500/25 bg-[#f9fafb] dark:bg-[#0a0c10] p-3 font-mono text-[11px] leading-relaxed text-neutral-800 dark:text-[#e6eaf2]">
               {entry.stackTrace}
             </pre>
+          </section>
+        )}
+
+        {(entry.parseWarning || entry.levelSource === 'inferred' || entry.serviceSource === 'missing') && (
+          <section className="space-y-1.5 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-4 text-xs">
+            <h3 className="font-semibold text-neutral-800 dark:text-white">
+              Extraction notes
+            </h3>
+            {entry.parseWarning && (
+              <p className="text-amber-700 dark:text-amber-300 font-mono text-[11px]">
+                {entry.parseWarning}
+              </p>
+            )}
+            <p className="text-[11px] text-neutral-500 dark:text-[#8693ab]">
+              Severity: {entry.levelSource ?? 'explicit'} · Service:{' '}
+              {entry.serviceSource === 'missing' ? 'not present in source log' : (entry.serviceSource ?? 'explicit')}
+            </p>
+          </section>
+        )}
+
+        {entry.metadata && Object.keys(entry.metadata).length > 0 && (
+          <section className="space-y-2 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-4">
+            <h3 className="text-xs font-semibold text-neutral-800 dark:text-white">
+              Structured fields
+            </h3>
+            <dl className="grid grid-cols-2 gap-2 rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f9fafb] dark:bg-[#0a0c10] p-3 font-mono text-[11px]">
+              {Object.entries(entry.metadata).map(([k, v]) => (
+                <div key={k} className="min-w-0">
+                  <dt className="truncate text-neutral-500 dark:text-[#7a869e]">{k}</dt>
+                  <dd className="truncate text-neutral-900 dark:text-[#e6eaf2]">{String(v)}</dd>
+                </div>
+              ))}
+            </dl>
           </section>
         )}
 

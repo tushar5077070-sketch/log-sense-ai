@@ -23,22 +23,25 @@ import {
   updateInvestigationStatus,
 } from './server/modules/database.ts';
 import { analyzeLogMetrics } from './server/modules/errorDetector.ts';
-import { parseLogContent } from './server/modules/logParser.ts';
+import { parseLogStream } from './server/modules/logParser.ts';
 import {
   buildCausalityGraph,
   buildCorrelationChains,
   clusterErrorPatterns,
   detectFrequencyAnomalies,
+  summarizeDuplicates,
 } from './server/modules/patternDetector.ts';
 import { buildInvestigationPdfBuffer } from './server/modules/reportGenerator.ts';
 import { listSampleLogs, readSampleLogContent } from './server/modules/sampleLogs.ts';
-import { redactLines } from './server/modules/secretRedactor.ts';
+import { redactText } from './server/modules/secretRedactor.ts';
 
 dotenv.config();
 
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB
-const ALLOWED_EXTENSIONS = new Set(['.log', '.txt', '.csv']);
+const STREAM_CHUNK_BYTES = 256 * 1024; // 256 KB
+const ALLOWED_EXTENSIONS = new Set(['.log', '.txt', '.csv', '.json', '.jsonl', '.ndjson']);
+const SUPPORTED_EXT_LIST = Array.from(ALLOWED_EXTENSIONS);
 const VALID_STATUSES = new Set<InvestigationStatus>(['open', 'investigating', 'resolved']);
 
 const upload = multer({
@@ -54,21 +57,96 @@ function isGeminiConfigured(): boolean {
   return Boolean(key && key !== 'MY_GEMINI_API_KEY');
 }
 
-function validateLogBuffer(buffer: Buffer, originalName: string): string {
+const BINARY_SIGNATURES: Array<{ label: string; bytes: number[] }> = [
+  { label: 'PDF document', bytes: [0x25, 0x50, 0x44, 0x46, 0x2d] },
+  { label: 'ZIP / Office archive', bytes: [0x50, 0x4b, 0x03, 0x04] },
+  { label: 'PNG image', bytes: [0x89, 0x50, 0x4e, 0x47] },
+  { label: 'JPEG image', bytes: [0xff, 0xd8, 0xff] },
+  { label: 'GIF image', bytes: [0x47, 0x49, 0x46, 0x38] },
+  { label: 'GZIP archive', bytes: [0x1f, 0x8b] },
+  { label: 'ELF executable', bytes: [0x7f, 0x45, 0x4c, 0x46] },
+];
+
+function validateLogBuffer(buffer: Buffer, originalName: string): Buffer {
   const ext = path.extname(originalName).toLowerCase();
   if (!ALLOWED_EXTENSIONS.has(ext)) {
-    throw new Error('Unsupported file format. Please upload a .log, .txt, or .csv file.');
+    throw new Error(
+      `Unsupported file format (${ext || 'no extension'}). Please upload a .log, .txt, .csv, .json, .jsonl, or .ndjson file.`
+    );
   }
   if (buffer.byteLength === 0) {
     throw new Error('The uploaded file is empty.');
   }
-  const sampleSlice = buffer.subarray(0, Math.min(buffer.byteLength, 8192));
+
+  // Reject well-known binary magic headers even if renamed to .log/.txt/.json
+  for (const sig of BINARY_SIGNATURES) {
+    if (
+      buffer.byteLength >= sig.bytes.length &&
+      sig.bytes.every((b, idx) => buffer[idx] === b)
+    ) {
+      throw new Error(
+        `Unsupported binary file (${sig.label}). Please upload plain-text or structured JSON logs.`
+      );
+    }
+  }
+
+  const sampleSlice = buffer.subarray(0, Math.min(buffer.byteLength, 16384));
   if (sampleSlice.includes(0)) {
     throw new Error(
-      'Binary files are not supported. Please upload plain-text .log, .txt, or .csv logs.'
+      'Binary files are not supported. Please upload UTF-8 text logs (.log, .txt, .csv, .json, .jsonl, .ndjson).'
     );
   }
-  return buffer.toString('utf8');
+
+  // Count non-printable control bytes (excluding tab, LF, CR, FF)
+  let controlCount = 0;
+  for (let i = 0; i < sampleSlice.length; i++) {
+    const b = sampleSlice[i];
+    if ((b < 0x09) || (b > 0x0d && b < 0x20 && b !== 0x1b)) {
+      controlCount++;
+    }
+  }
+  if (sampleSlice.length > 0 && controlCount / sampleSlice.length > 0.05) {
+    throw new Error(
+      'File contains excessive non-printable binary characters. Please upload UTF-8 text or JSON logs.'
+    );
+  }
+
+  // Validate UTF-8 encoding across the sample slice (avoid cutting mid-character at the end)
+  const checkSlice =
+    buffer.byteLength > sampleSlice.length
+      ? sampleSlice.subarray(0, Math.max(0, sampleSlice.length - 4))
+      : sampleSlice;
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(checkSlice);
+  } catch {
+    throw new Error(
+      'Unsupported character encoding. Please convert the log file to UTF-8 and try again.'
+    );
+  }
+
+  return buffer;
+}
+
+async function* chunkBufferLines(
+  buffer: Buffer,
+  tracker: { count: number; types: Set<string> }
+): AsyncGenerator<string> {
+  const decoder = new TextDecoder('utf-8');
+  let carry = '';
+  for (let offset = 0; offset < buffer.byteLength; offset += STREAM_CHUNK_BYTES) {
+    const end = Math.min(buffer.byteLength, offset + STREAM_CHUNK_BYTES);
+    const decoded = decoder.decode(buffer.subarray(offset, end), { stream: end < buffer.byteLength });
+    const combined = (carry + decoded).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const lines = combined.split('\n');
+    carry = lines.pop() ?? '';
+    if (lines.length > 0) {
+      yield lines.map((line) => redactText(line, tracker)).join('\n') + '\n';
+    }
+  }
+  const tail = carry + decoder.decode();
+  if (tail.length > 0) {
+    yield redactText(tail, tracker);
+  }
 }
 
 type ProgressCallback = (
@@ -79,45 +157,70 @@ type ProgressCallback = (
 ) => void;
 
 async function runFullAnalysisPipeline(params: {
-  rawContent: string;
+  rawBuffer: Buffer;
   fileName: string;
   fileSizeBytes: number;
   forceLocalMode?: boolean;
   onProgress?: ProgressCallback;
 }): Promise<InvestigationRecord> {
-  const { rawContent, fileName, fileSizeBytes, forceLocalMode, onProgress } = params;
+  const { rawBuffer, fileName, fileSizeBytes, forceLocalMode, onProgress } = params;
 
   onProgress?.(
     'reading',
-    'Reading log entries',
-    `Validating ${fileName} and scrubbing sensitive tokens`,
-    12
+    'Streaming & scrubbing log entries',
+    `Validating ${fileName} (${(fileSizeBytes / 1024).toFixed(1)} KB) and redacting sensitive tokens`,
+    14
   );
-  const rawLines = rawContent.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
-  const { cleaned, summary: redaction } = redactLines(rawLines);
-  const sanitizedContent = cleaned.join('\n');
+  const redactionTracker = { count: 0, types: new Set<string>() };
 
   onProgress?.(
     'parsing',
-    'Extracting timestamps and severity',
-    `Normalizing ${rawLines.length.toLocaleString()} raw line(s)`,
+    'Detecting format & extracting fields',
+    `Parsing ${fileName} in ${Math.round(STREAM_CHUNK_BYTES / 1024)} KB chunks`,
     28
   );
-  const parsed = parseLogContent(sanitizedContent, fileName);
+  const parsed = await parseLogStream(
+    chunkBufferLines(rawBuffer, redactionTracker),
+    fileName,
+    {
+      onChunk: ({ linesProcessed }) => {
+        if (linesProcessed > 0 && linesProcessed % 10000 === 0) {
+          onProgress?.(
+            'parsing',
+            'Detecting format & extracting fields',
+            `Processed ${linesProcessed.toLocaleString()} line(s) from ${fileName}`,
+            34
+          );
+        }
+      },
+    }
+  );
+  const redaction = {
+    redactionCount: redactionTracker.count,
+    redactionTypes: Array.from(redactionTracker.types),
+  };
+
+  const errorClusters = clusterErrorPatterns(parsed.entries);
+  const duplicateSummary = summarizeDuplicates(parsed.entries, errorClusters);
 
   const { summary, timeSeries } = analyzeLogMetrics(
     parsed.entries,
     parsed.totalRawLines,
-    parsed.malformedLineCount
+    parsed.malformedLineCount,
+    {
+      formatDetection: parsed.formatDetection,
+      truncatedLineCount: parsed.truncatedLineCount,
+      isTruncated: parsed.isTruncated,
+      duplicateSummary,
+    }
   );
 
   onProgress?.(
     'patterns',
-    'Detecting recurring patterns',
-    `Clustering ${summary.severityCounts.ERROR + summary.severityCounts.CRITICAL + summary.severityCounts.FATAL} failure events`,
-    46
+    'Detecting duplicates & anomalies',
+    `Found ${duplicateSummary.exactDuplicateEvents} duplicate(s) and ${errorClusters.length} pattern(s) (${parsed.formatDetection.label})`,
+    48
   );
-  const errorClusters = clusterErrorPatterns(parsed.entries);
   const anomalies = detectFrequencyAnomalies(timeSeries, parsed.entries);
 
   onProgress?.(
@@ -214,7 +317,11 @@ function formatApiError(err: unknown): { status: number; message: string } {
         'Gemini API rate limit reached (429). Retry shortly or run Local Rule-Based Analysis Mode.',
     };
   }
-  if (/empty|unsupported|binary|no parseable|whitespace|csv file contains/i.test(msg)) {
+  if (
+    /empty|unsupported|binary|no parseable|whitespace|csv file contains|invalid json|utf-8|non-printable|character encoding/i.test(
+      msg
+    )
+  ) {
     return { status: 400, message: msg };
   }
   return { status: 500, message: msg };
@@ -269,6 +376,7 @@ async function startServer() {
       ok: true,
       geminiConfigured: isGeminiConfigured(),
       maxUploadMb: 15,
+      supportedExtensions: SUPPORTED_EXT_LIST,
     });
   });
 
@@ -285,14 +393,14 @@ async function startServer() {
           res.status(400).json({ error: 'No log file was provided.' });
           return;
         }
-        const rawContent = validateLogBuffer(req.file.buffer, req.file.originalname);
+        const rawBuffer = validateLogBuffer(req.file.buffer, req.file.originalname);
         const forceLocalMode = req.body?.mode === 'local';
         const fileName = path.basename(req.file.originalname);
         const fileSizeBytes = req.file.size;
 
         await handleStreamableAnalysis(req, res, (onProgress) =>
           runFullAnalysisPipeline({
-            rawContent,
+            rawBuffer,
             fileName,
             fileSizeBytes,
             forceLocalMode,
@@ -331,7 +439,7 @@ async function startServer() {
 
       await handleStreamableAnalysis(req, res, (onProgress) =>
         runFullAnalysisPipeline({
-          rawContent: content,
+          rawBuffer: buf,
           fileName: safeName,
           fileSizeBytes: buf.byteLength,
           forceLocalMode,
@@ -355,7 +463,7 @@ async function startServer() {
 
       await handleStreamableAnalysis(req, res, (onProgress) =>
         runFullAnalysisPipeline({
-          rawContent: sample.content,
+          rawBuffer: Buffer.from(sample.content, 'utf8'),
           fileName: sample.meta.fileName,
           fileSizeBytes: sample.sizeBytes,
           forceLocalMode,
