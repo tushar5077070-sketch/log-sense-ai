@@ -62,6 +62,7 @@ import {
   formatTimelineAsMarkdown,
   reconstructIncidentTimeline,
 } from './src/lib/timelineReconstructor.ts';
+import { buildServiceDependencyMap } from './src/lib/serviceDependencyEngine.ts';
 
 dotenv.config();
 
@@ -350,6 +351,7 @@ async function runFullAnalysisPipeline(params: {
     ...record,
     similarIncidents,
     reconstructedTimeline: reconstructIncidentTimeline(record.logEntries, record.anomalies),
+    serviceDependencyMap: buildServiceDependencyMap(record.logEntries),
   };
 }
 
@@ -564,6 +566,8 @@ async function startServer() {
       reconstructedTimeline:
         record.reconstructedTimeline ??
         reconstructIncidentTimeline(record.logEntries, record.anomalies),
+      serviceDependencyMap:
+        record.serviceDependencyMap ?? buildServiceDependencyMap(record.logEntries),
     };
   };
 
@@ -1042,6 +1046,24 @@ async function startServer() {
         `attachment; filename="LogSense_Timeline_${safeDownloadName}.json"`
       );
       res.send(formatTimelineAsJson(timeline, record.fileName));
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.get('/api/investigations/:id/dependencies', (req: Request, res: Response) => {
+    try {
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const record = getInvestigationById(String(req.params.id), ownerId, orgId);
+      if (!record) {
+        res.status(404).json({ error: 'Investigation not found.' });
+        return;
+      }
+      const serviceDependencyMap =
+        record.serviceDependencyMap ?? buildServiceDependencyMap(record.logEntries);
+      res.json({ serviceDependencyMap });
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });

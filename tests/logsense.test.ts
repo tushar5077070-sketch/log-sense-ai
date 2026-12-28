@@ -47,6 +47,7 @@ import {
   formatTimelineAsMarkdown,
   reconstructIncidentTimeline,
 } from '../src/lib/timelineReconstructor.ts';
+import { buildServiceDependencyMap } from '../src/lib/serviceDependencyEngine.ts';
 import type { InvestigationRecord } from '../src/types/logsense.ts';
 
 test('secretRedactor scrubs DB passwords, Bearer JWTs, API keys, and JSON credentials while keeping valid JSON', () => {
@@ -1243,4 +1244,134 @@ test('SQLite historical knowledge and match verifications enforce strict (ownerI
     deleteInvestigation(idA2, ownerA);
     deleteInvestigation(idOtherOrg, ownerA);
   }
+});
+
+test('serviceDependencyEngine maps real observed vs inferred dependencies on db failure and api timeout samples', () => {
+  // 1. Database connection failure sample
+  const dbRaw = fs.readFileSync(
+    path.resolve(process.cwd(), 'data/sample_logs/01_database_connection_failure.log'),
+    'utf8'
+  );
+  const dbParsed = parseLogContent(dbRaw, '01_database_connection_failure.log');
+  const dbMap = buildServiceDependencyMap(dbParsed.entries);
+
+  assert.ok(dbMap.summary.observedServiceCount >= 3);
+  assert.ok(dbMap.summary.externalDependencyCount >= 1);
+  assert.equal(dbMap.summary.isMultiServiceFailure, true);
+
+  const gwToOrder = dbMap.edges.find(
+    (e) => e.sourceService === 'api-gateway' && e.targetService === 'order-service'
+  );
+  assert.ok(gwToOrder, 'Expected observed dependency api-gateway -> order-service');
+  assert.equal(gwToOrder.relationshipType, 'observed');
+  assert.ok(gwToOrder.sharedTraceCount >= 1);
+  assert.equal(gwToOrder.failureDirection, 'target-failed-first');
+  assert.ok(gwToOrder.evidence.length >= 1);
+
+  const dbExternal = dbMap.nodes.find(
+    (n) => n.nodeKind === 'external' && n.name.includes('db-prod.internal')
+  );
+  assert.ok(dbExternal, 'Expected explicit external dependency db-prod.internal:5432');
+
+  assert.ok(dbMap.propagationPaths.some((p) => p.classification === 'observed'));
+  assert.ok(dbMap.correlatedEvents.some((e) => e.relationshipType === 'observed'));
+
+  // 2. API timeout sample: api-gateway -> payment-proxy is observed; checkout-service is inferred only
+  const timeoutRaw = fs.readFileSync(
+    path.resolve(process.cwd(), 'data/sample_logs/04_api_timeout.txt'),
+    'utf8'
+  );
+  const timeoutParsed = parseLogContent(timeoutRaw, '04_api_timeout.txt');
+  const timeoutMap = buildServiceDependencyMap(timeoutParsed.entries);
+
+  const gwToPay = timeoutMap.edges.find(
+    (e) => e.sourceService === 'api-gateway' && e.targetService === 'payment-proxy'
+  );
+  assert.ok(gwToPay, 'Expected observed dependency api-gateway -> payment-proxy');
+  assert.equal(gwToPay.relationshipType, 'observed');
+
+  const checkoutEdge = timeoutMap.edges.find(
+    (e) => e.sourceService === 'checkout-service' || e.targetService === 'checkout-service'
+  );
+  assert.ok(checkoutEdge, 'Expected inferred timing correlation for checkout-service');
+  assert.equal(
+    checkoutEdge.relationshipType,
+    'inferred',
+    'checkout-service has no trace ID or explicit service reference so edge MUST be inferred'
+  );
+
+  const vendorExt = timeoutMap.nodes.find(
+    (n) => n.nodeKind === 'external' && n.name.includes('api.payments-vendor.example')
+  );
+  assert.ok(vendorExt, 'Expected explicit external host api.payments-vendor.example');
+});
+
+test('serviceDependencyEngine never invents edges from service names alone and honors explicit metadata and limitations', () => {
+  // 1. Names imply Payment -> Database -> Authentication, but NO evidence connects them
+  const unrelatedRaw = [
+    '2026-12-01T08:00:00Z ERROR [payment-service] Card format validation rejected input',
+    '2026-12-01T08:15:00Z ERROR [database-service] Scheduled backup checksum mismatch',
+    '2026-12-01T08:30:00Z ERROR [authentication-service] Invalid password submitted for guest',
+  ].join('\n');
+  const unrelatedParsed = parseLogContent(unrelatedRaw, 'unrelated_services.log');
+  const unrelatedMap = buildServiceDependencyMap(unrelatedParsed.entries);
+
+  assert.equal(unrelatedMap.summary.observedServiceCount, 3);
+  assert.equal(
+    unrelatedMap.edges.length,
+    0,
+    'Must NOT invent dependencies from service names alone when no trace, ref, or timing evidence exists'
+  );
+  assert.ok(unrelatedMap.limitations.some((l) => l.id === 'lim-no-edges'));
+  assert.ok(unrelatedMap.limitations.some((l) => l.id === 'lim-no-traces'));
+
+  // 2. Explicit structured metadata links (caller / downstream) produce observed edges
+  const metaJson = JSON.stringify([
+    {
+      timestamp: '2026-12-02T10:00:00Z',
+      level: 'ERROR',
+      service: 'payment-service',
+      downstream: 'database-service',
+      message: 'Write failed',
+    },
+    {
+      timestamp: '2026-12-02T10:00:01Z',
+      level: 'ERROR',
+      service: 'database-service',
+      caller: 'payment-service',
+      downstream: 'auth-service',
+      message: 'Token check failed',
+    },
+  ]);
+  const metaParsed = parseLogContent(metaJson, 'metadata_deps.json');
+  // Attach structured metadata fields simulating enriched parsed entries
+  const metaEntries = metaParsed.entries.map((e, i) => ({
+    ...e,
+    metadata: (i === 0
+      ? { downstream: 'database-service' }
+      : { caller: 'payment-service', downstream: 'auth-service' }) as Record<string, string>,
+  }));
+  const metaMap = buildServiceDependencyMap(metaEntries);
+
+  const payToDb = metaMap.edges.find(
+    (e) => e.sourceService === 'payment-service' && e.targetService === 'database-service'
+  );
+  const dbToAuth = metaMap.edges.find(
+    (e) => e.sourceService === 'database-service' && e.targetService === 'auth-service'
+  );
+  assert.ok(payToDb && payToDb.relationshipType === 'observed' && payToDb.primarySignal === 'explicit-metadata');
+  assert.ok(dbToAuth && dbToAuth.relationshipType === 'observed' && dbToAuth.primarySignal === 'explicit-metadata');
+
+  // 3. Untimed / untagged logs surface honest limitations
+  const sparseRaw = [
+    'Plain unstructured error without service or timestamp',
+    'Another unstructured warning without metadata',
+  ].join('\n');
+  const sparseParsed = parseLogContent(sparseRaw, 'sparse_deps.txt');
+  const sparseMap = buildServiceDependencyMap(sparseParsed.entries);
+
+  assert.equal(sparseMap.nodes.length, 0);
+  assert.equal(sparseMap.edges.length, 0);
+  assert.ok(sparseMap.limitations.some((l) => l.id === 'lim-missing-service'));
+  assert.ok(sparseMap.limitations.some((l) => l.id === 'lim-missing-timestamps'));
 });

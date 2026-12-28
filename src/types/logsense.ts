@@ -603,6 +603,175 @@ export interface HistoricalAnalytics {
   }>;
 }
 
+export type ServiceDependencySignalKind =
+  | 'explicit-metadata'
+  | 'explicit-message'
+  | 'shared-trace'
+  | 'shared-error-code'
+  | 'temporal-correlation';
+
+export type ServicePropagationRole =
+  | 'likely-origin'
+  | 'propagator'
+  | 'impacted-downstream'
+  | 'isolated-failure'
+  | 'healthy';
+
+export type ServiceHealthStatus = 'Critical' | 'Degraded' | 'Warning' | 'Healthy';
+
+export interface ServiceDependencyEvidence {
+  signalKind: ServiceDependencySignalKind;
+  relationshipType: 'observed' | 'inferred';
+  lineNumber: number;
+  targetLineNumber?: number;
+  timestampUtc: string | null;
+  sourceService: string;
+  targetService: string;
+  traceId?: string | null;
+  errorCode?: string | null;
+  excerpt: string;
+  rationale: string;
+  deltaMs?: number | null;
+}
+
+export interface ServiceDependencyNode {
+  id: string;
+  name: string;
+  nodeKind: 'service' | 'external';
+  status: ServiceHealthStatus;
+  propagationRole: ServicePropagationRole;
+  totalLogs: number;
+  criticalCount: number;
+  errorCount: number;
+  warningCount: number;
+  infoCount: number;
+  errorRate: number;
+  firstSeenUtc: string | null;
+  lastSeenUtc: string | null;
+  firstErrorLine: number | null;
+  firstErrorUtc: string | null;
+  firstErrorMessage: string | null;
+  topErrorTemplates: Array<{
+    template: string;
+    sampleMessage: string;
+    count: number;
+    level: LogLevel;
+    sampleLine: number;
+  }>;
+  errorCodes: string[];
+  traceIds: string[];
+  upstreamDependencies: string[];
+  downstreamDependents: string[];
+  observedLinkCount: number;
+  inferredLinkCount: number;
+  sourceBreakdown: {
+    explicit: number;
+    inferred: number;
+    missing: number;
+  };
+  incidentSummary: string;
+  layer: number;
+}
+
+export interface ServiceDependencyEdge {
+  id: string;
+  sourceId: string;
+  targetId: string;
+  /** Caller service (depends on target) */
+  sourceService: string;
+  /** Dependency service / external host (upstream provider) */
+  targetService: string;
+  relationshipType: 'observed' | 'inferred';
+  primarySignal: ServiceDependencySignalKind;
+  signalKinds: ServiceDependencySignalKind[];
+  confidenceScore: number;
+  eventCount: number;
+  sharedTraceCount: number;
+  failureCorrelationCount: number;
+  failureDirection:
+    | 'target-failed-first'
+    | 'source-failed-first'
+    | 'both-failing'
+    | 'no-failure-evidence';
+  avgDeltaMs: number | null;
+  label: string;
+  summary: string;
+  evidence: ServiceDependencyEvidence[];
+}
+
+export interface ServicePropagationStep {
+  service: string;
+  nodeKind: 'service' | 'external';
+  status: ServiceHealthStatus;
+  lineNumber: number;
+  timestampUtc: string | null;
+  level: LogLevel;
+  message: string;
+  roleInPath: 'origin' | 'intermediate' | 'downstream-impact';
+  linkTypeToPrev?: 'observed' | 'inferred';
+  signalKindToPrev?: ServiceDependencySignalKind;
+  deltaMsFromPrev: number | null;
+}
+
+export interface ServicePropagationPath {
+  id: string;
+  title: string;
+  classification: 'observed' | 'inferred' | 'mixed';
+  traceId: string | null;
+  services: string[];
+  totalSpanMs: number | null;
+  summary: string;
+  steps: ServicePropagationStep[];
+}
+
+export interface CrossServiceCorrelationEvent {
+  id: string;
+  lineNumber: number;
+  timestampUtc: string | null;
+  level: LogLevel;
+  service: string;
+  relatedServices: string[];
+  correlationKind: 'shared-trace' | 'explicit-reference' | 'shared-error-code' | 'temporal-window';
+  relationshipType: 'observed' | 'inferred';
+  traceId: string | null;
+  errorCode: string | null;
+  message: string;
+  rationale: string;
+}
+
+export interface ServiceDependencyLimitation {
+  id: string;
+  severity: 'high' | 'warning' | 'info';
+  title: string;
+  detail: string;
+  affectedCount: number;
+}
+
+export interface ServiceDependencySummary {
+  observedServiceCount: number;
+  externalDependencyCount: number;
+  failingServiceCount: number;
+  criticalServiceCount: number;
+  observedEdgeCount: number;
+  inferredEdgeCount: number;
+  untaggedLogCount: number;
+  traceCorrelationCount: number;
+  likelyOriginServices: string[];
+  isMultiServiceFailure: boolean;
+  propagationAssessment: string;
+}
+
+export interface ServiceDependencyMap {
+  generatedAt: string;
+  disclaimer: string;
+  summary: ServiceDependencySummary;
+  nodes: ServiceDependencyNode[];
+  edges: ServiceDependencyEdge[];
+  propagationPaths: ServicePropagationPath[];
+  correlatedEvents: CrossServiceCorrelationEvent[];
+  limitations: ServiceDependencyLimitation[];
+}
+
 export interface InvestigationRecord {
   id: string;
   fileName: string;
@@ -620,6 +789,7 @@ export interface InvestigationRecord {
   correlationChains: CorrelationChain[];
   causalityGraph?: CausalityGraph;
   reconstructedTimeline?: ReconstructedTimeline;
+  serviceDependencyMap?: ServiceDependencyMap;
   redaction: RedactionSummary;
   rootCauseReport: RootCauseReport;
   logEntries: ParsedLogEntry[];

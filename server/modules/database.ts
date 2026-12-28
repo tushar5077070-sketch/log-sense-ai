@@ -240,6 +240,7 @@ export function saveInvestigation(
     },
     similarIncidents: undefined,
     reconstructedTimeline: undefined,
+    serviceDependencyMap: undefined,
     summary: {
       ...record.summary,
       storedEntryCount: stored.length,
@@ -899,6 +900,7 @@ export function updateInvestigationStatus(
     ...updated,
     similarIncidents: undefined,
     reconstructedTimeline: undefined,
+    serviceDependencyMap: undefined,
     summary: {
       ...updated.summary,
       storedEntryCount: stored.length,
