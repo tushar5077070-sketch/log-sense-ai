@@ -1,13 +1,20 @@
 import { Download, FileCode2, Info } from 'lucide-react';
 import type { InvestigationRecord } from '../types/logsense';
+import { formatInvestigationSummary } from '../lib/clipboard';
+import { CopyButton } from './ui/CopyButton';
 import { EmptyState, SectionCard } from './ui/DesignSystem';
 
 interface ReportsViewProps {
   investigation: InvestigationRecord | null;
   onNavigateUpload: () => void;
+  onNotify?: (variant: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
-export function ReportsView({ investigation, onNavigateUpload }: ReportsViewProps) {
+export function ReportsView({
+  investigation,
+  onNavigateUpload,
+  onNotify,
+}: ReportsViewProps) {
   if (!investigation) {
     return (
       <EmptyState
@@ -40,9 +47,19 @@ export function ReportsView({ investigation, onNavigateUpload }: ReportsViewProp
       subtitle="Export a formatted PDF dossier or raw JSON bundle with root cause evidence and remediation steps."
       action={
         <div className="flex flex-wrap items-center gap-2">
+          <CopyButton
+            text={() => formatInvestigationSummary(investigation)}
+            label="Copy summary"
+            successMessage="Report summary copied"
+            onNotify={onNotify}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] px-3 py-1.5 text-xs font-medium text-neutral-800 dark:text-[#e6eaf2] transition-colors hover:border-blue-500 whitespace-nowrap shrink-0"
+          />
           <button
             type="button"
-            onClick={handleDownloadJson}
+            onClick={() => {
+              handleDownloadJson();
+              onNotify?.('success', 'JSON report exported', investigation.fileName);
+            }}
             className="inline-flex items-center gap-1.5 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] px-3 py-1.5 text-xs font-medium text-neutral-800 dark:text-[#e6eaf2] transition-colors hover:border-blue-500 whitespace-nowrap shrink-0"
           >
             <FileCode2 className="h-3.5 w-3.5" />
@@ -52,6 +69,7 @@ export function ReportsView({ investigation, onNavigateUpload }: ReportsViewProp
           <a
             href={`/api/investigations/${investigation.id}/report.pdf`}
             download
+            onClick={() => onNotify?.('info', 'Downloading PDF report', investigation.fileName)}
             className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
           >
             <Download className="h-3.5 w-3.5" />

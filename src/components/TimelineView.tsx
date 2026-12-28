@@ -7,6 +7,7 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  X,
 } from 'lucide-react';
 import type {
   InvestigationListItem,
@@ -38,6 +39,8 @@ interface TimelineViewProps {
   settings: WorkspaceSettings;
   assistantOpen: boolean;
   selectedEventLine: number | null;
+  initialBucket?: TimeSeriesBucket | null;
+  onClearInitialBucket?: () => void;
   onSelectEventLine: (lineNumber: number | null) => void;
   onOpenExplorerWithLevel: (level: 'ALL' | LogLevel, service?: string) => void;
   onOpenExplorerAtLine: (lineNumber: number) => void;
@@ -46,6 +49,7 @@ interface TimelineViewProps {
   onRunSample: (sampleId: string) => void;
   onNavigate: (tab: string) => void;
   onAskAiAboutEvent: (entry: ParsedLogEntry) => void;
+  onNotify?: (variant: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
 type TimelineFilter = 'KEY' | 'ALL' | 'CRITICAL' | 'ERROR' | 'WARNING' | 'INFO';
@@ -94,6 +98,8 @@ export function TimelineView({
   settings,
   assistantOpen,
   selectedEventLine,
+  initialBucket = null,
+  onClearInitialBucket,
   onSelectEventLine,
   onOpenExplorerWithLevel,
   onOpenExplorerAtLine,
@@ -102,11 +108,12 @@ export function TimelineView({
   onRunSample,
   onNavigate,
   onAskAiAboutEvent,
+  onNotify,
 }: TimelineViewProps) {
   const [filterMode, setFilterMode] = useState<TimelineFilter>('KEY');
   const [serviceFilter, setServiceFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeBucket, setActiveBucket] = useState<TimeSeriesBucket | null>(null);
+  const [activeBucket, setActiveBucket] = useState<TimeSeriesBucket | null>(initialBucket);
   const [visibleLimit, setVisibleLimit] = useState(INITIAL_RENDER_CAP);
   const rowRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
 
@@ -117,6 +124,14 @@ export function TimelineView({
     setActiveBucket(null);
     setVisibleLimit(INITIAL_RENDER_CAP);
   }, [investigation?.id]);
+
+  useEffect(() => {
+    if (initialBucket) {
+      setActiveBucket(initialBucket);
+      setFilterMode('ALL');
+      onClearInitialBucket?.();
+    }
+  }, [initialBucket, onClearInitialBucket]);
 
   useEffect(() => {
     setVisibleLimit(INITIAL_RENDER_CAP);
@@ -474,12 +489,23 @@ export function TimelineView({
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
                   <input
                     type="text"
+                    data-search-input="true"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Filter events..."
                     aria-label="Filter timeline events"
-                    className="w-full rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#0a0c10] py-1.5 pl-8 pr-2.5 font-mono text-xs text-neutral-900 dark:text-[#e6eaf2] placeholder:text-neutral-400 dark:placeholder:text-[#5d687d]"
+                    className="w-full rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#0a0c10] py-1.5 pl-8 pr-7 font-mono text-xs text-neutral-900 dark:text-[#e6eaf2] placeholder:text-neutral-400 dark:placeholder:text-[#5d687d] focus:border-blue-500 focus:outline-none"
                   />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      aria-label="Clear timeline search"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-neutral-400 hover:bg-neutral-200 dark:hover:bg-[#1c212c] hover:text-neutral-900 dark:hover:text-white"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
@@ -645,6 +671,7 @@ export function TimelineView({
               hasNext={selectedListIdx >= 0 && selectedListIdx < timelineEvents.length - 1}
               onPrev={() => selectAdjacent(-1)}
               onNext={() => selectAdjacent(1)}
+              onNotify={onNotify}
             />
           </aside>
         )}
@@ -663,7 +690,7 @@ export function TimelineView({
               onClick={() => onSelectEventLine(null)}
               className="fixed inset-0 bg-black/55"
             />
-            <aside className="relative z-10 h-full w-full max-w-md border-l border-[#e3e7ed] dark:border-[#232936] shadow-2xl">
+            <aside className="animate-drawer-in relative z-10 h-full w-full max-w-md border-l border-[#e3e7ed] dark:border-[#232936] shadow-2xl">
               <EventContextPanel
                 entry={selectedEntry}
                 allEntries={investigation.logEntries}
@@ -677,6 +704,7 @@ export function TimelineView({
                 hasNext={selectedListIdx >= 0 && selectedListIdx < timelineEvents.length - 1}
                 onPrev={() => selectAdjacent(-1)}
                 onNext={() => selectAdjacent(1)}
+                onNotify={onNotify}
               />
             </aside>
           </div>

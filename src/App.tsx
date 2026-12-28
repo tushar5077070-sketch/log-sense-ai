@@ -5,6 +5,7 @@ import {
   Clock,
   FileSearch,
   History,
+  Keyboard,
   LayoutDashboard,
   Menu,
   MessageSquare,
@@ -26,6 +27,7 @@ import type {
   LogLevel,
   ParsedLogEntry,
   SampleLogMeta,
+  TimeSeriesBucket,
   WorkspaceSettings,
 } from './types/logsense';
 import {
@@ -33,12 +35,13 @@ import {
   type PipelineProgressState,
 } from './components/AnalysisProgressPanel';
 import { AssistantDrawer } from './components/AssistantDrawer';
-import { HistoryView } from './components/HistoryView';
+import { HistoryView, type HistoryStatusFilter } from './components/HistoryView';
 import { LogExplorerView } from './components/LogExplorerView';
 import { OverviewView } from './components/OverviewView';
 import { RootCauseView } from './components/RootCauseView';
 import { ServiceHealthView } from './components/ServiceHealthView';
 import { SettingsView } from './components/SettingsView';
+import { ShortcutsModal } from './components/ShortcutsModal';
 import { TimelineView } from './components/TimelineView';
 import { ToastContainer, type ToastItem } from './components/Toast';
 import { UploadView } from './components/UploadView';
@@ -138,9 +141,14 @@ export default function App() {
   const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
   const [explorerLevelFilter, setExplorerLevelFilter] = useState<'ALL' | LogLevel>('ALL');
   const [explorerServiceFilter, setExplorerServiceFilter] = useState<string>('ALL');
+  const [explorerViewMode, setExplorerViewMode] = useState<'flat' | 'grouped'>('flat');
+  const [historyStatusFilter, setHistoryStatusFilter] = useState<HistoryStatusFilter>('all');
+  const [pendingTimelineBucket, setPendingTimelineBucket] =
+    useState<TimeSeriesBucket | null>(null);
 
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [assistantDraft, setAssistantDraft] = useState<string | null>(null);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
   const [settings, setSettings] = useState<WorkspaceSettings>(loadSavedSettings);
 
@@ -170,12 +178,36 @@ export default function App() {
     }
   }, [activeNav, activeInvestigation?.id, selectedEventLine]);
 
-  // Global shortcut: Ctrl/Cmd + J toggles the AI Assistant drawer
+  // Global shortcuts: Ctrl/Cmd + J (AI drawer), / (focus search), ? (shortcuts help)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
         e.preventDefault();
+        setShortcutsOpen(false);
         setAssistantOpen((open) => !open);
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT' ||
+        target?.isContentEditable;
+      if (isTyping || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((open) => !open);
+      } else if (e.key === '/') {
+        const searchEl = document.querySelector<HTMLInputElement>(
+          '[data-search-input="true"]'
+        );
+        if (searchEl) {
+          e.preventDefault();
+          searchEl.focus();
+          searchEl.select();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -205,9 +237,6 @@ export default function App() {
     (variant: ToastItem['variant'], title: string, description?: string) => {
       const id = crypto.randomUUID();
       setToasts((prev) => [...prev.slice(-3), { id, variant, title, description }]);
-      setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 4500);
     },
     []
   );
@@ -590,10 +619,15 @@ export default function App() {
     setActiveNav('explorer');
   };
 
-  const handleOpenExplorerWithLevel = (level: 'ALL' | LogLevel, service = 'ALL') => {
+  const handleOpenExplorerWithLevel = (
+    level: 'ALL' | LogLevel,
+    service = 'ALL',
+    viewMode: 'flat' | 'grouped' = 'flat'
+  ) => {
     setHighlightedLine(null);
     setExplorerLevelFilter(level);
     setExplorerServiceFilter(service);
+    setExplorerViewMode(viewMode);
     setActiveNav('explorer');
   };
 
@@ -601,7 +635,18 @@ export default function App() {
     setHighlightedLine(null);
     setExplorerServiceFilter(service);
     setExplorerLevelFilter(level);
+    setExplorerViewMode('flat');
     setActiveNav('explorer');
+  };
+
+  const handleOpenActiveIncidents = () => {
+    setHistoryStatusFilter('active');
+    setActiveNav('history');
+  };
+
+  const handleInspectBucketInTimeline = (bucket: TimeSeriesBucket) => {
+    setPendingTimelineBucket(bucket);
+    setActiveNav('incidents');
   };
 
   const handleAskAiAboutEvent = (entry: ParsedLogEntry) => {
@@ -907,6 +952,15 @@ export default function App() {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={() => setShortcutsOpen(true)}
+              aria-label="Keyboard shortcuts"
+              title="Keyboard shortcuts (?)"
+              className="hidden sm:inline-flex items-center justify-center rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] p-1.5 text-neutral-600 dark:text-[#94a0b8] transition-colors hover:border-blue-500 hover:text-neutral-900 dark:hover:text-white shrink-0"
+            >
+              <Keyboard className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
               onClick={() => setAssistantOpen(true)}
               aria-label="Open AI Assistant drawer"
               className="inline-flex items-center gap-1.5 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] px-3 py-1.5 text-xs font-medium text-neutral-800 dark:text-[#e6eaf2] transition-colors hover:border-blue-500 whitespace-nowrap shrink-0"
@@ -933,116 +987,131 @@ export default function App() {
             <AnalysisProgressPanel progress={progress} />
           )}
 
-          {activeNav === 'overview' && (
-            <OverviewView
-              investigation={activeInvestigation}
-              history={history}
-              samples={samples}
-              loading={analyzing}
-              bootstrapping={bootstrapping}
-              onNavigate={handleNavigate}
-              onOpenExplorerWithLevel={handleOpenExplorerWithLevel}
-              onOpenInvestigation={handleOpenInvestigation}
-              onUpdateStatus={handleUpdateStatus}
-              onRunSample={(id) => handleRunSample(id)}
-              onInspectLine={handleInspectLineInTimeline}
-            />
-          )}
+          <div key={activeNav} className="animate-view-enter space-y-5">
+            {activeNav === 'overview' && (
+              <OverviewView
+                investigation={activeInvestigation}
+                history={history}
+                samples={samples}
+                loading={analyzing}
+                bootstrapping={bootstrapping}
+                onNavigate={handleNavigate}
+                onOpenExplorerWithLevel={handleOpenExplorerWithLevel}
+                onOpenActiveIncidents={handleOpenActiveIncidents}
+                onInspectBucketInTimeline={handleInspectBucketInTimeline}
+                onOpenInvestigation={handleOpenInvestigation}
+                onUpdateStatus={handleUpdateStatus}
+                onRunSample={(id) => handleRunSample(id)}
+                onInspectLine={handleInspectLineInTimeline}
+                onNotify={pushToast}
+              />
+            )}
 
-          {activeNav === 'explorer' && (
-            <LogExplorerView
-              investigation={activeInvestigation}
-              highlightedLine={highlightedLine}
-              initialLevelFilter={explorerLevelFilter}
-              initialServiceFilter={explorerServiceFilter}
-              settings={settings}
-              onClearHighlight={() => setHighlightedLine(null)}
-              onNavigateUpload={() => setActiveNav('upload')}
-              onInspectLineInTimeline={handleInspectLineInTimeline}
-              onAskAiAboutEvent={handleAskAiAboutEvent}
-            />
-          )}
+            {activeNav === 'explorer' && (
+              <LogExplorerView
+                investigation={activeInvestigation}
+                highlightedLine={highlightedLine}
+                initialLevelFilter={explorerLevelFilter}
+                initialServiceFilter={explorerServiceFilter}
+                initialViewMode={explorerViewMode}
+                settings={settings}
+                onClearHighlight={() => setHighlightedLine(null)}
+                onNavigateUpload={() => setActiveNav('upload')}
+                onInspectLineInTimeline={handleInspectLineInTimeline}
+                onAskAiAboutEvent={handleAskAiAboutEvent}
+                onNotify={pushToast}
+              />
+            )}
 
-          {activeNav === 'ai-investigation' && (
-            <RootCauseView
-              investigation={activeInvestigation}
-              geminiConfigured={geminiConfigured}
-              reanalyzing={reanalyzing}
-              chatSending={chatSending}
-              chatError={chatError}
-              onReanalyze={handleReanalyze}
-              onUpdateStatus={handleUpdateStatus}
-              onSendQuestion={handleSendQuestion}
-              onInspectLine={handleInspectLineInTimeline}
-              onOpenAssistantDrawer={() => setAssistantOpen(true)}
-              onNavigateUpload={() => setActiveNav('upload')}
-            />
-          )}
+            {activeNav === 'ai-investigation' && (
+              <RootCauseView
+                investigation={activeInvestigation}
+                geminiConfigured={geminiConfigured}
+                reanalyzing={reanalyzing}
+                chatSending={chatSending}
+                chatError={chatError}
+                onReanalyze={handleReanalyze}
+                onUpdateStatus={handleUpdateStatus}
+                onSendQuestion={handleSendQuestion}
+                onInspectLine={handleInspectLineInTimeline}
+                onOpenExplorerWithLevel={(level) => handleOpenExplorerWithLevel(level)}
+                onOpenAssistantDrawer={() => setAssistantOpen(true)}
+                onNavigateUpload={() => setActiveNav('upload')}
+                onNotify={pushToast}
+              />
+            )}
 
-          {activeNav === 'incidents' && (
-            <TimelineView
-              investigation={activeInvestigation}
-              history={history}
-              samples={samples}
-              loading={analyzing}
-              bootstrapping={bootstrapping}
-              settings={settings}
-              assistantOpen={assistantOpen}
-              selectedEventLine={selectedEventLine}
-              onSelectEventLine={setSelectedEventLine}
-              onOpenExplorerWithLevel={handleOpenExplorerWithLevel}
-              onOpenExplorerAtLine={handleOpenExplorerAtLine}
-              onOpenInvestigation={handleOpenInvestigation}
-              onUpdateStatus={handleUpdateStatus}
-              onRunSample={(id) => handleRunSample(id)}
-              onNavigate={handleNavigate}
-              onAskAiAboutEvent={handleAskAiAboutEvent}
-            />
-          )}
+            {activeNav === 'incidents' && (
+              <TimelineView
+                investigation={activeInvestigation}
+                history={history}
+                samples={samples}
+                loading={analyzing}
+                bootstrapping={bootstrapping}
+                settings={settings}
+                assistantOpen={assistantOpen}
+                selectedEventLine={selectedEventLine}
+                initialBucket={pendingTimelineBucket}
+                onClearInitialBucket={() => setPendingTimelineBucket(null)}
+                onSelectEventLine={setSelectedEventLine}
+                onOpenExplorerWithLevel={handleOpenExplorerWithLevel}
+                onOpenExplorerAtLine={handleOpenExplorerAtLine}
+                onOpenInvestigation={handleOpenInvestigation}
+                onUpdateStatus={handleUpdateStatus}
+                onRunSample={(id) => handleRunSample(id)}
+                onNavigate={handleNavigate}
+                onAskAiAboutEvent={handleAskAiAboutEvent}
+                onNotify={pushToast}
+              />
+            )}
 
-          {activeNav === 'services' && (
-            <ServiceHealthView
-              investigation={activeInvestigation}
-              onOpenExplorerForService={handleOpenExplorerForService}
-              onInspectLine={handleInspectLineInTimeline}
-              onAskAiAboutEvent={handleAskAiAboutEvent}
-              onNavigateUpload={() => setActiveNav('upload')}
-            />
-          )}
+            {activeNav === 'services' && (
+              <ServiceHealthView
+                investigation={activeInvestigation}
+                onOpenExplorerForService={handleOpenExplorerForService}
+                onInspectLine={handleInspectLineInTimeline}
+                onAskAiAboutEvent={handleAskAiAboutEvent}
+                onNavigateUpload={() => setActiveNav('upload')}
+                onNotify={pushToast}
+              />
+            )}
 
-          {activeNav === 'history' && (
-            <HistoryView
-              history={history}
-              activeInvestigation={activeInvestigation}
-              activeId={activeInvestigation?.id ?? null}
-              onOpen={handleOpenInvestigation}
-              onDelete={handleDeleteInvestigation}
-              onNavigateUpload={() => setActiveNav('upload')}
-            />
-          )}
+            {activeNav === 'history' && (
+              <HistoryView
+                history={history}
+                activeInvestigation={activeInvestigation}
+                activeId={activeInvestigation?.id ?? null}
+                initialStatusFilter={historyStatusFilter}
+                onOpen={handleOpenInvestigation}
+                onDelete={handleDeleteInvestigation}
+                onNavigateUpload={() => setActiveNav('upload')}
+                onNotify={pushToast}
+              />
+            )}
 
-          {activeNav === 'upload' && (
-            <UploadView
-              samples={samples}
-              geminiConfigured={geminiConfigured}
-              defaultMode={settings.defaultAnalysisMode}
-              loading={analyzing}
-              progress={progress}
-              onUploadFile={handleUploadFile}
-              onAnalyzePaste={handleAnalyzePaste}
-              onRunSample={handleRunSample}
-            />
-          )}
+            {activeNav === 'upload' && (
+              <UploadView
+                samples={samples}
+                geminiConfigured={geminiConfigured}
+                defaultMode={settings.defaultAnalysisMode}
+                loading={analyzing}
+                progress={progress}
+                onUploadFile={handleUploadFile}
+                onAnalyzePaste={handleAnalyzePaste}
+                onRunSample={handleRunSample}
+              />
+            )}
 
-          {activeNav === 'settings' && (
-            <SettingsView
-              settings={settings}
-              geminiConfigured={geminiConfigured}
-              savedCount={history.length}
-              onUpdateSettings={updateSettings}
-              onResetSettings={resetSettings}
-            />
-          )}
+            {activeNav === 'settings' && (
+              <SettingsView
+                settings={settings}
+                geminiConfigured={geminiConfigured}
+                savedCount={history.length}
+                onUpdateSettings={updateSettings}
+                onResetSettings={resetSettings}
+              />
+            )}
+          </div>
         </main>
       </div>
 
@@ -1058,7 +1127,10 @@ export default function App() {
         onSendQuestion={handleSendQuestion}
         onInspectLine={handleInspectLineInTimeline}
         onNavigateUpload={() => setActiveNav('upload')}
+        onNotify={pushToast}
       />
+
+      <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </div>

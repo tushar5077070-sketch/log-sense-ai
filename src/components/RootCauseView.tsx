@@ -12,9 +12,12 @@ import type {
   ChatMessage,
   InvestigationRecord,
   InvestigationStatus,
+  LogLevel,
 } from '../types/logsense';
+import { formatInvestigationSummary } from '../lib/clipboard';
 import { CausalityMap } from './CausalityMap';
 import { ErrorTrendChart, SeverityDistributionChart } from './Charts';
+import { CopyButton } from './ui/CopyButton';
 import {
   EmptyState,
   FormattedMarkdown,
@@ -33,8 +36,10 @@ interface RootCauseViewProps {
   onUpdateStatus: (status: InvestigationStatus) => void;
   onSendQuestion: (question: string) => void;
   onInspectLine: (lineNumber: number) => void;
+  onOpenExplorerWithLevel?: (level: 'ALL' | LogLevel) => void;
   onOpenAssistantDrawer: () => void;
   onNavigateUpload: () => void;
+  onNotify?: (variant: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
 const SUGGESTED_QUESTIONS = [
@@ -88,7 +93,7 @@ function CollapsibleSection({
         </button>
         {headerAction && <div className="shrink-0">{headerAction}</div>}
       </div>
-      {open && <div className="p-5">{children}</div>}
+      {open && <div className="animate-panel-expand p-5">{children}</div>}
     </section>
   );
 }
@@ -103,8 +108,10 @@ export function RootCauseView({
   onUpdateStatus,
   onSendQuestion,
   onInspectLine,
+  onOpenExplorerWithLevel,
   onOpenAssistantDrawer,
   onNavigateUpload,
+  onNotify,
 }: RootCauseViewProps) {
   const [questionInput, setQuestionInput] = useState('');
   const chatInputRef = useRef<HTMLInputElement | null>(null);
@@ -173,6 +180,14 @@ export function RootCauseView({
         actions={
           <>
             <StatusToggle value={investigation.status} onChange={onUpdateStatus} />
+            <CopyButton
+              text={() => formatInvestigationSummary(investigation)}
+              label="Copy report"
+              copiedLabel="Copied"
+              successMessage="Investigation report copied"
+              onNotify={onNotify}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] px-3 py-1.5 text-xs font-medium text-neutral-800 dark:text-[#e6eaf2] transition-colors hover:border-blue-500 whitespace-nowrap shrink-0"
+            />
             {geminiConfigured && (
               <button
                 type="button"
@@ -218,9 +233,19 @@ export function RootCauseView({
               <p className="text-sm leading-relaxed text-neutral-700 dark:text-[#c7d0e0]">
                 {rca.executiveSummary}
               </p>
-              <div className="rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f5f6f8] dark:bg-[#0a0c10] px-3.5 py-2.5 font-mono text-xs text-neutral-800 dark:text-[#e6eaf2]">
-                <span className="text-neutral-500 dark:text-[#7a869e] mr-2">Trigger:</span>
-                {rca.triggerEvent}
+              <div className="flex items-start justify-between gap-3 rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f5f6f8] dark:bg-[#0a0c10] px-3.5 py-2.5 font-mono text-xs text-neutral-800 dark:text-[#e6eaf2]">
+                <div className="min-w-0 break-words">
+                  <span className="text-neutral-500 dark:text-[#7a869e] mr-2">Trigger:</span>
+                  {rca.triggerEvent}
+                </div>
+                <CopyButton
+                  text={rca.triggerEvent}
+                  iconOnly
+                  title="Copy trigger event"
+                  ariaLabel="Copy trigger event"
+                  successMessage="Trigger event copied"
+                  onNotify={onNotify}
+                />
               </div>
             </div>
 
@@ -322,13 +347,24 @@ export function RootCauseView({
                           {ev.relevance}
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => onInspectLine(ev.lineNumber)}
-                        className="rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#161a23] px-2.5 py-1 font-mono text-xs text-neutral-800 dark:text-[#e6eaf2] transition-colors hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 whitespace-nowrap shrink-0"
-                      >
-                        Inspect L{ev.lineNumber}
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <CopyButton
+                          text={ev.excerpt}
+                          iconOnly
+                          title={`Copy evidence from line ${ev.lineNumber}`}
+                          ariaLabel={`Copy evidence from line ${ev.lineNumber}`}
+                          successMessage={`Copied evidence line ${ev.lineNumber}`}
+                          onNotify={onNotify}
+                          className="rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#161a23] p-1.5 text-neutral-600 dark:text-[#94a0b8] transition-colors hover:border-blue-500 hover:text-neutral-900 dark:hover:text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => onInspectLine(ev.lineNumber)}
+                          className="rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#161a23] px-2.5 py-1 font-mono text-xs text-neutral-800 dark:text-[#e6eaf2] transition-colors hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 whitespace-nowrap shrink-0"
+                        >
+                          Inspect L{ev.lineNumber}
+                        </button>
+                      </div>
                     </div>
                   );
                 })
@@ -410,14 +446,25 @@ export function RootCauseView({
                         </div>
                       )}
                   </div>
-                  <span className="mt-1 font-mono text-[10px] text-neutral-500 dark:text-[#7a869e]">
-                    {msg.role === 'user'
-                      ? 'You'
-                      : msg.mode === 'gemini'
-                        ? 'Gemini'
-                        : 'Local Rules'}{' '}
-                    · {new Date(msg.createdAt).toLocaleTimeString()}
-                  </span>
+                  <div className="mt-1 flex items-center gap-2 font-mono text-[10px] text-neutral-500 dark:text-[#7a869e]">
+                    <span>
+                      {msg.role === 'user'
+                        ? 'You'
+                        : msg.mode === 'gemini'
+                          ? 'Gemini'
+                          : 'Local Rules'}{' '}
+                      · {new Date(msg.createdAt).toLocaleTimeString()}
+                    </span>
+                    {msg.role === 'assistant' && (
+                      <CopyButton
+                        text={msg.content}
+                        label="Copy"
+                        successMessage="Assistant reply copied"
+                        onNotify={onNotify}
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-sans text-[10px] text-neutral-500 dark:text-[#8693ab] transition-colors hover:bg-neutral-200/70 dark:hover:bg-[#1c212c] hover:text-neutral-900 dark:hover:text-white"
+                      />
+                    )}
+                  </div>
                 </div>
               ))}
             </div>
@@ -486,6 +533,7 @@ export function RootCauseView({
             <SeverityDistributionChart
               counts={summary.severityCounts}
               total={summary.totalEntries}
+              onSelectLevel={onOpenExplorerWithLevel}
             />
           </div>
         </div>
@@ -517,15 +565,25 @@ export function RootCauseView({
                   <p className="font-mono text-xs text-neutral-800 dark:text-[#e6eaf2] break-words">
                     {cluster.sampleMessage.slice(0, 160)}
                   </p>
-                  {cluster.sampleLines[0] && (
-                    <button
-                      type="button"
-                      onClick={() => onInspectLine(cluster.sampleLines[0])}
-                      className="font-mono text-[11px] text-blue-600 dark:text-blue-400 hover:underline"
-                    >
-                      Inspect Line {cluster.sampleLines[0]} →
-                    </button>
-                  )}
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    {cluster.sampleLines[0] ? (
+                      <button
+                        type="button"
+                        onClick={() => onInspectLine(cluster.sampleLines[0])}
+                        className="font-mono text-[11px] text-blue-600 dark:text-blue-400 hover:underline"
+                      >
+                        Inspect Line {cluster.sampleLines[0]} →
+                      </button>
+                    ) : (
+                      <span />
+                    )}
+                    <CopyButton
+                      text={cluster.sampleMessage}
+                      label="Copy"
+                      successMessage="Error pattern copied"
+                      onNotify={onNotify}
+                    />
+                  </div>
                 </div>
               );
             })}
@@ -545,13 +603,33 @@ export function RootCauseView({
               key={idx}
               className="rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f5f6f8] dark:bg-[#0a0c10] p-4 space-y-3"
             >
-              <div>
-                <h3 className="font-display text-sm font-semibold text-neutral-900 dark:text-white">
-                  {idx + 1}. {rec.title}
-                </h3>
-                <p className="mt-1 text-xs leading-relaxed text-neutral-600 dark:text-[#94a0b8]">
-                  {rec.explanation}
-                </p>
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <h3 className="font-display text-sm font-semibold text-neutral-900 dark:text-white">
+                    {idx + 1}. {rec.title}
+                  </h3>
+                  <p className="mt-1 text-xs leading-relaxed text-neutral-600 dark:text-[#94a0b8]">
+                    {rec.explanation}
+                  </p>
+                </div>
+                <CopyButton
+                  text={[
+                    `${idx + 1}. ${rec.title}`,
+                    rec.explanation,
+                    '',
+                    'Debugging steps:',
+                    ...rec.debuggingSteps.map((s) => `- ${s}`),
+                    '',
+                    'Possible solutions:',
+                    ...rec.possibleSolutions.map((s) => `- ${s}`),
+                    '',
+                    'Prevention:',
+                    ...rec.preventionSteps.map((s) => `- ${s}`),
+                  ].join('\n')}
+                  label="Copy"
+                  successMessage={`Copied recommendation ${idx + 1}`}
+                  onNotify={onNotify}
+                />
               </div>
               <div className="grid grid-cols-1 gap-4 md:grid-cols-3 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-3">
                 <div className="space-y-1.5">

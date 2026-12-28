@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { AlertCircle, MessageSquare, Send, X } from 'lucide-react';
 import type { ChatMessage, InvestigationRecord } from '../types/logsense';
+import { CopyButton } from './ui/CopyButton';
 import { FormattedMarkdown } from './ui/DesignSystem';
 
 interface AssistantDrawerProps {
@@ -14,6 +15,7 @@ interface AssistantDrawerProps {
   onSendQuestion: (question: string) => void;
   onInspectLine: (lineNumber: number) => void;
   onNavigateUpload: () => void;
+  onNotify?: (variant: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
 const SUGGESTED_QUESTIONS = [
@@ -34,6 +36,7 @@ export function AssistantDrawer({
   onSendQuestion,
   onInspectLine,
   onNavigateUpload,
+  onNotify,
 }: AssistantDrawerProps) {
   const [input, setInput] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -94,7 +97,7 @@ export function AssistantDrawer({
       />
 
       {/* Drawer Panel */}
-      <aside className="relative z-10 flex h-full w-full max-w-md flex-col border-l border-[#e3e7ed] dark:border-[#232936] bg-white dark:bg-[#10131a] shadow-2xl">
+      <aside className="animate-drawer-in relative z-10 flex h-full w-full max-w-md flex-col border-l border-[#e3e7ed] dark:border-[#232936] bg-white dark:bg-[#10131a] shadow-2xl">
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-[#e3e7ed] dark:border-[#1e2430] px-5 py-4">
           <div className="min-w-0">
@@ -214,14 +217,25 @@ export function AssistantDrawer({
                           </div>
                         )}
                     </div>
-                    <span className="mt-1 font-mono text-[10px] text-neutral-500 dark:text-[#7a869e]">
-                      {msg.role === 'user'
-                        ? 'You'
-                        : msg.mode === 'gemini'
-                          ? 'Gemini'
-                          : 'Local Rules'}{' '}
-                      · {new Date(msg.createdAt).toLocaleTimeString()}
-                    </span>
+                    <div className="mt-1 flex items-center gap-2 font-mono text-[10px] text-neutral-500 dark:text-[#7a869e]">
+                      <span>
+                        {msg.role === 'user'
+                          ? 'You'
+                          : msg.mode === 'gemini'
+                            ? 'Gemini'
+                            : 'Local Rules'}{' '}
+                        · {new Date(msg.createdAt).toLocaleTimeString()}
+                      </span>
+                      {msg.role === 'assistant' && (
+                        <CopyButton
+                          text={msg.content}
+                          label="Copy"
+                          successMessage="Assistant reply copied"
+                          onNotify={onNotify}
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-sans text-[10px] text-neutral-500 dark:text-[#8693ab] transition-colors hover:bg-neutral-200/70 dark:hover:bg-[#1c212c] hover:text-neutral-900 dark:hover:text-white"
+                        />
+                      )}
+                    </div>
                   </div>
                 ))
               )}

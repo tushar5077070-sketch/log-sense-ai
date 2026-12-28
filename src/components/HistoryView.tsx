@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { Download, FolderOpen, Search, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Download, FolderOpen, Search, Trash2, X } from 'lucide-react';
 import type {
   InvestigationListItem,
   InvestigationRecord,
@@ -8,31 +8,42 @@ import type {
 import { ReportsView } from './ReportsView';
 import { EmptyState, PageHeader, STATUS_META } from './ui/DesignSystem';
 
+export type HistoryStatusFilter = 'all' | 'active' | InvestigationStatus;
+
 interface HistoryViewProps {
   history: InvestigationListItem[];
   activeInvestigation: InvestigationRecord | null;
   activeId: string | null;
+  initialStatusFilter?: HistoryStatusFilter;
   onOpen: (id: string) => void;
   onDelete: (id: string) => void;
   onNavigateUpload: () => void;
+  onNotify?: (variant: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
 export function HistoryView({
   history,
   activeInvestigation,
   activeId,
+  initialStatusFilter = 'all',
   onOpen,
   onDelete,
   onNavigateUpload,
+  onNotify,
 }: HistoryViewProps) {
   const [query, setQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | InvestigationStatus>('all');
+  const [statusFilter, setStatusFilter] = useState<HistoryStatusFilter>(initialStatusFilter);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
 
+  useEffect(() => {
+    setStatusFilter(initialStatusFilter);
+  }, [initialStatusFilter]);
+
   const statusCounts = useMemo(() => {
-    const counts = { all: history.length, open: 0, investigating: 0, resolved: 0 };
+    const counts = { all: history.length, active: 0, open: 0, investigating: 0, resolved: 0 };
     for (const item of history) {
       counts[item.status] += 1;
+      if (item.status !== 'resolved') counts.active += 1;
     }
     return counts;
   }, [history]);
@@ -40,7 +51,14 @@ export function HistoryView({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return history.filter((item) => {
-      if (statusFilter !== 'all' && item.status !== statusFilter) return false;
+      if (statusFilter === 'active' && item.status === 'resolved') return false;
+      if (
+        statusFilter !== 'all' &&
+        statusFilter !== 'active' &&
+        item.status !== statusFilter
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         item.fileName.toLowerCase().includes(q) ||
@@ -54,18 +72,29 @@ export function HistoryView({
     <div className="space-y-5">
       <PageHeader
         title="Analysis History"
-        description="Reopen past investigations, export PDF/JSON dossiers, or remove older records from server-side SQLite storage."
+        description="Reopen past investigations, export PDF/JSON dossiers, or remove older records from server-side SQLite storage. Press / to search."
         actions={
           <div className="relative min-w-[240px]">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400 dark:text-[#7a869e]" />
             <input
               type="text"
+              data-search-input="true"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Filter by file, cause, or status..."
               aria-label="Filter saved investigations"
-              className="w-full rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#10131a] py-1.5 pl-8 pr-3 text-xs text-neutral-900 dark:text-[#e6eaf2] placeholder:text-neutral-400 dark:placeholder:text-[#7a869e] focus:border-blue-500 focus:outline-none"
+              className="w-full rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#10131a] py-1.5 pl-8 pr-8 text-xs text-neutral-900 dark:text-[#e6eaf2] placeholder:text-neutral-400 dark:placeholder:text-[#7a869e] focus:border-blue-500 focus:outline-none"
             />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery('')}
+                aria-label="Clear search filter"
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-neutral-400 hover:bg-neutral-200 dark:hover:bg-[#1c212c] hover:text-neutral-900 dark:hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         }
       />
@@ -80,6 +109,7 @@ export function HistoryView({
           {(
             [
               { id: 'all', label: 'All' },
+              { id: 'active', label: 'Active' },
               { id: 'open', label: 'Open' },
               { id: 'investigating', label: 'Investigating' },
               { id: 'resolved', label: 'Resolved' },
@@ -113,14 +143,14 @@ export function HistoryView({
           title={
             history.length === 0
               ? 'No saved investigations yet'
-              : 'No investigations match your filter'
+              : `No ${statusFilter === 'all' ? '' : `${statusFilter} `}investigations found`
           }
           description={
             history.length === 0
-              ? 'Uploaded files and sample scenario runs are saved automatically.'
-              : 'Try clearing your search term or switching the status filter.'
+              ? 'Uploaded files and sample scenario runs are saved automatically so you can revisit them anytime.'
+              : 'Try clearing your search term or switching to All to inspect every saved record.'
           }
-          actionLabel={history.length === 0 ? 'Upload first log file' : 'Clear filters'}
+          actionLabel={history.length === 0 ? 'Upload first log file' : 'Show all investigations'}
           onAction={
             history.length === 0
               ? onNavigateUpload
@@ -161,14 +191,20 @@ export function HistoryView({
                       }`}
                     >
                       <td className="px-4 py-3">
-                        <div className="font-mono font-medium text-neutral-900 dark:text-[#e6eaf2]">
-                          {item.fileName}
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-neutral-500 dark:text-[#7a869e] font-mono tabular-nums">
-                          {new Date(item.createdAt).toLocaleString()} ·{' '}
-                          {item.fileFormat.toUpperCase()} ·{' '}
-                          {item.analysisMode === 'gemini' ? 'Gemini' : 'Local'}
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onOpen(item.id)}
+                          className="text-left group"
+                        >
+                          <div className="font-mono font-medium text-neutral-900 dark:text-[#e6eaf2] group-hover:text-blue-600 dark:group-hover:text-blue-400">
+                            {item.fileName}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-neutral-500 dark:text-[#7a869e] font-mono tabular-nums">
+                            {new Date(item.createdAt).toLocaleString()} ·{' '}
+                            {item.fileFormat.toUpperCase()} ·{' '}
+                            {item.analysisMode === 'gemini' ? 'Gemini' : 'Local'}
+                          </div>
+                        </button>
                       </td>
                       <td className="px-4 py-3 max-w-md text-neutral-600 dark:text-[#94a0b8]">
                         <p className="line-clamp-2">{item.probableRootCause}</p>
@@ -221,6 +257,7 @@ export function HistoryView({
                             <a
                               href={`/api/investigations/${item.id}/report.pdf`}
                               download
+                              onClick={() => onNotify?.('info', 'Downloading PDF report', item.fileName)}
                               title={`Download PDF report for ${item.fileName}`}
                               aria-label={`Download PDF report for ${item.fileName}`}
                               className="inline-flex items-center justify-center rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] p-1 text-neutral-600 dark:text-[#94a0b8] transition-colors hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400"
@@ -252,6 +289,7 @@ export function HistoryView({
         <ReportsView
           investigation={activeInvestigation}
           onNavigateUpload={onNavigateUpload}
+          onNotify={onNotify}
         />
       )}
     </div>

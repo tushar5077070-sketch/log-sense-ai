@@ -67,18 +67,23 @@ export function ErrorTrendChart({
           </span>
         </div>
 
-        <div className="font-mono text-[11px] tabular-nums text-neutral-600 dark:text-[#94a0b8]">
+        <div
+          aria-live="polite"
+          className="font-mono text-[11px] tabular-nums text-neutral-600 dark:text-[#94a0b8]"
+        >
           {hovered ? (
             <span>
               {hovered.bucketLabel} · {hovered.totalCount} total ·{' '}
               <span className="text-red-600 dark:text-red-400">{hovered.criticalCount} crit</span> ·{' '}
               <span className="text-orange-600 dark:text-orange-400">{hovered.errorCount} err</span> ·{' '}
               <span className="text-amber-600 dark:text-amber-400">{hovered.warningCount} warn</span>
-              {hoveredAnomaly ? ` · Spike z=${hoveredAnomaly.zScore}` : ''}
+              {hoveredAnomaly ? ` · Spike z=${hoveredAnomaly.zScore.toFixed(1)}` : ''}
             </span>
           ) : (
             <span>
-              {onSelectBucket ? 'Click a bar to focus window' : 'Hover a bucket for breakdown'}
+              {onSelectBucket
+                ? 'Hover or focus a bar · Click to filter window'
+                : 'Hover or focus a bar for breakdown'}
             </span>
           )}
         </div>
@@ -106,9 +111,24 @@ export function ErrorTrendChart({
             const errH = (bucket.errorCount / maxTotal) * 100;
             const warnH = (bucket.warningCount / maxTotal) * 100;
             const infoH = (bucket.infoCount / maxTotal) * 100;
-            const isSpike = anomalyMap.has(bucket.bucketLabel);
-            const isHovered = hoveredIndex === idx;
+            const anomaly = anomalyMap.get(bucket.bucketLabel);
+            const isSpike = Boolean(anomaly);
+            const isActive = hoveredIndex === idx;
             const isSelected = activeBucketLabel === bucket.bucketLabel;
+
+            const bucketFailTotal = bucket.criticalCount + bucket.errorCount;
+            const bucketErrPct =
+              bucket.totalCount > 0
+                ? ((bucketFailTotal / bucket.totalCount) * 100).toFixed(0)
+                : '0';
+
+            // Keep tooltip inside chart bounds on left & right edge buckets
+            const tooltipPositionClass =
+              idx <= 1
+                ? 'left-0 translate-x-0'
+                : idx >= timeSeries.length - 2
+                  ? 'right-0 translate-x-0'
+                  : 'left-1/2 -translate-x-1/2';
 
             return (
               <button
@@ -120,23 +140,55 @@ export function ErrorTrendChart({
                 onBlur={() => setHoveredIndex(null)}
                 onClick={() => onSelectBucket?.(bucket)}
                 aria-pressed={onSelectBucket ? isSelected : undefined}
-                aria-label={`${bucket.bucketLabel}: ${bucket.totalCount} logs, ${bucket.criticalCount} critical, ${bucket.errorCount} error, ${bucket.warningCount} warning${isSpike ? ', anomaly spike' : ''}`}
+                aria-label={`${bucket.bucketLabel}: ${bucket.totalCount} logs, ${bucket.criticalCount} critical, ${bucket.errorCount} error, ${bucket.warningCount} warning${isSpike ? `, anomaly spike z=${anomaly!.zScore.toFixed(1)}` : ''}${onSelectBucket ? '. Click to focus this time window.' : ''}`}
                 className={`group relative flex h-full flex-1 flex-col justify-end rounded-xs px-0.5 transition-colors duration-150 ${
                   isSelected
                     ? 'bg-blue-500/18 ring-1 ring-blue-500'
-                    : isHovered
+                    : isActive
                       ? 'bg-neutral-200/60 dark:bg-[#1c212c]'
                       : ''
                 }`}
               >
-                {isHovered && (
-                  <div className="pointer-events-none absolute -top-2 left-1/2 z-20 -translate-x-1/2 -translate-y-full whitespace-nowrap rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#161a23] px-2.5 py-1.5 font-mono text-[11px] text-neutral-800 dark:text-[#e6eaf2] shadow-lg shadow-black/15 dark:shadow-black/50">
-                    <div className="font-semibold text-neutral-900 dark:text-white">
-                      {bucket.bucketLabel}
+                {isActive && (
+                  <div
+                    role="tooltip"
+                    className={`animate-panel-expand pointer-events-none absolute -top-2 z-30 -translate-y-full min-w-[185px] whitespace-nowrap rounded-lg border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#161a23] px-3 py-2 text-left font-mono text-[11px] text-neutral-800 dark:text-[#e6eaf2] shadow-xl shadow-black/15 dark:shadow-black/55 ${tooltipPositionClass}`}
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="font-semibold text-neutral-900 dark:text-white">
+                        {bucket.bucketLabel}
+                      </span>
+                      <span className="text-[10px] text-neutral-500 dark:text-[#8693ab]">
+                        {bucket.totalCount} logs
+                      </span>
                     </div>
-                    <div className="mt-0.5 text-neutral-500 dark:text-[#94a0b8]">
-                      Crit {bucket.criticalCount} · Err {bucket.errorCount} · Warn {bucket.warningCount} · Info {bucket.infoCount}
+                    <div className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-0.5 text-[10px] tabular-nums">
+                      <span className="text-red-600 dark:text-red-400">
+                        Crit: {bucket.criticalCount}
+                      </span>
+                      <span className="text-orange-600 dark:text-orange-400">
+                        Err: {bucket.errorCount}
+                      </span>
+                      <span className="text-amber-600 dark:text-amber-400">
+                        Warn: {bucket.warningCount}
+                      </span>
+                      <span className="text-neutral-500 dark:text-[#94a0b8]">
+                        Info: {bucket.infoCount}
+                      </span>
                     </div>
+                    <div className="mt-1.5 border-t border-[#e3e7ed] dark:border-[#232936] pt-1 flex items-center justify-between gap-2 text-[10px] text-neutral-500 dark:text-[#8693ab]">
+                      <span>{bucketErrPct}% failure rate</span>
+                      {anomaly && (
+                        <span className="font-semibold text-red-600 dark:text-red-400">
+                          Spike z={anomaly.zScore.toFixed(1)}
+                        </span>
+                      )}
+                    </div>
+                    {onSelectBucket && (
+                      <div className="mt-1 text-[10px] font-sans text-blue-600 dark:text-blue-400">
+                        {isSelected ? 'Click to clear window' : 'Click to inspect window →'}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -149,25 +201,25 @@ export function ErrorTrendChart({
                   <div className="flex w-full flex-col justify-end overflow-hidden rounded-t-[2px] h-full">
                     {critH > 0 && (
                       <div
-                        className="w-full bg-red-500 transition-opacity group-hover:opacity-100 opacity-90"
+                        className="w-full bg-red-500 transition-all duration-200 group-hover:opacity-100 opacity-90"
                         style={{ height: `${Math.max(3, critH)}%` }}
                       />
                     )}
                     {errH > 0 && (
                       <div
-                        className="w-full bg-orange-500 transition-opacity group-hover:opacity-100 opacity-90"
+                        className="w-full bg-orange-500 transition-all duration-200 group-hover:opacity-100 opacity-90"
                         style={{ height: `${Math.max(3, errH)}%` }}
                       />
                     )}
                     {warnH > 0 && (
                       <div
-                        className="w-full bg-amber-500 transition-opacity group-hover:opacity-100 opacity-85"
+                        className="w-full bg-amber-500 transition-all duration-200 group-hover:opacity-100 opacity-85"
                         style={{ height: `${Math.max(2, warnH)}%` }}
                       />
                     )}
                     {infoH > 0 && (
                       <div
-                        className="w-full bg-neutral-300 dark:bg-[#2d3647] transition-opacity group-hover:opacity-100 opacity-80"
+                        className="w-full bg-neutral-300 dark:bg-[#2d3647] transition-all duration-200 group-hover:opacity-100 opacity-80"
                         style={{ height: `${Math.max(2, infoH)}%` }}
                       />
                     )}
@@ -202,6 +254,9 @@ export function SeverityDistributionChart({
   onSelectLevel,
 }: SeverityDistributionProps) {
   const levels = ['FATAL', 'CRITICAL', 'ERROR', 'WARNING', 'INFO', 'DEBUG'] as const;
+  type DistLevel = (typeof levels)[number];
+  const [activeLevel, setActiveLevel] = useState<DistLevel | null>(null);
+
   const rows = levels.map((lvl) => ({
     level: lvl,
     count: counts[lvl],
@@ -222,6 +277,9 @@ export function SeverityDistributionChart({
 
   const problemTotal = counts.FATAL + counts.CRITICAL + counts.ERROR;
   const problemPct = total > 0 ? ((problemTotal / total) * 100).toFixed(1) : '0.0';
+  const activeRow = activeLevel ? rows.find((r) => r.level === activeLevel) ?? null : null;
+  const activePct =
+    activeRow && total > 0 ? ((activeRow.count / total) * 100).toFixed(1) : '0.0';
 
   return (
     <div className="space-y-4">
@@ -235,38 +293,68 @@ export function SeverityDistributionChart({
             className="stroke-[#e3e7ed] dark:stroke-[#1c212c]"
             strokeWidth="10"
           />
-          {segments.map((seg) => (
-            <circle
-              key={seg.level}
-              cx="45"
-              cy="45"
-              r={radius}
-              fill="none"
-              stroke={seg.hex}
-              strokeWidth="10"
-              strokeDasharray={`${seg.length} ${circumference}`}
-              strokeDashoffset={-seg.offset}
-            />
-          ))}
+          {segments.map((seg) => {
+            const dimmed = activeLevel !== null && activeLevel !== seg.level;
+            return (
+              <circle
+                key={seg.level}
+                cx="45"
+                cy="45"
+                r={radius}
+                fill="none"
+                stroke={seg.hex}
+                strokeWidth={activeLevel === seg.level ? 12 : 10}
+                strokeDasharray={`${seg.length} ${circumference}`}
+                strokeDashoffset={-seg.offset}
+                onMouseEnter={() => setActiveLevel(seg.level)}
+                onMouseLeave={() => setActiveLevel(null)}
+                onClick={() => onSelectLevel?.(seg.level)}
+                style={{
+                  opacity: dimmed ? 0.28 : 1,
+                  cursor: onSelectLevel ? 'pointer' : 'default',
+                  transition: 'opacity 150ms ease, stroke-width 150ms ease',
+                }}
+              />
+            );
+          })}
         </svg>
         <div className="min-w-0 space-y-0.5">
-          <p className="font-mono text-lg font-semibold tabular-nums text-neutral-900 dark:text-white">
-            {problemPct}% error rate
-          </p>
-          <p className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#8693ab]">
-            {problemTotal.toLocaleString()} err/crit · {counts.WARNING.toLocaleString()} warn
-          </p>
-          {counts.UNKNOWN > 0 && (
-            <p className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#7a869e]">
-              {counts.UNKNOWN.toLocaleString()} unclassified lines
-            </p>
+          {activeRow ? (
+            <>
+              <p className={`font-mono text-lg font-semibold tabular-nums ${activeRow.textClass}`}>
+                {activePct}% {activeRow.shortLabel}
+              </p>
+              <p className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#8693ab]">
+                {activeRow.count.toLocaleString()} of {total.toLocaleString()} entries
+              </p>
+              {onSelectLevel && (
+                <p className="text-[11px] text-blue-600 dark:text-blue-400">
+                  Click to filter logs →
+                </p>
+              )}
+            </>
+          ) : (
+            <>
+              <p className="font-mono text-lg font-semibold tabular-nums text-neutral-900 dark:text-white">
+                {problemPct}% error rate
+              </p>
+              <p className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#8693ab]">
+                {problemTotal.toLocaleString()} err/crit · {counts.WARNING.toLocaleString()} warn
+              </p>
+              {counts.UNKNOWN > 0 && (
+                <p className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#7a869e]">
+                  {counts.UNKNOWN.toLocaleString()} unclassified lines
+                </p>
+              )}
+            </>
           )}
         </div>
       </div>
 
-      <div className="space-y-1.5">
+      <div className="space-y-1">
         {rows.map((row) => {
           const pct = total > 0 ? (row.count / total) * 100 : 0;
+          const isActive = activeLevel === row.level;
           const content = (
             <>
               <div className="flex items-center justify-between text-xs">
@@ -289,8 +377,16 @@ export function SeverityDistributionChart({
               <button
                 key={row.level}
                 type="button"
+                onMouseEnter={() => setActiveLevel(row.level)}
+                onMouseLeave={() => setActiveLevel(null)}
+                onFocus={() => setActiveLevel(row.level)}
+                onBlur={() => setActiveLevel(null)}
                 onClick={() => onSelectLevel(row.level)}
-                className="block w-full rounded-md px-2 py-1.5 text-left space-y-1 transition-colors hover:bg-[#f5f6f8] dark:hover:bg-[#161a23]"
+                className={`block w-full rounded-md px-2 py-1.5 text-left space-y-1 transition-colors duration-150 ${
+                  isActive
+                    ? 'bg-[#f1f3f6] dark:bg-[#161a23]'
+                    : 'hover:bg-[#f5f6f8] dark:hover:bg-[#161a23]'
+                }`}
               >
                 {content}
               </button>
@@ -298,7 +394,14 @@ export function SeverityDistributionChart({
           }
 
           return (
-            <div key={row.level} className="space-y-1 px-1 py-1">
+            <div
+              key={row.level}
+              onMouseEnter={() => setActiveLevel(row.level)}
+              onMouseLeave={() => setActiveLevel(null)}
+              className={`space-y-1 rounded-md px-2 py-1 transition-colors ${
+                isActive ? 'bg-[#f5f6f8] dark:bg-[#161a23]' : ''
+              }`}
+            >
               {content}
             </div>
           );

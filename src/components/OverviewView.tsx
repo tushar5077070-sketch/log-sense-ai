@@ -5,9 +5,12 @@ import type {
   InvestigationStatus,
   LogLevel,
   SampleLogMeta,
+  TimeSeriesBucket,
 } from '../types/logsense';
+import { formatInvestigationSummary } from '../lib/clipboard';
 import { ErrorTrendChart, SeverityDistributionChart } from './Charts';
 import { DashboardSkeleton } from './Skeletons';
+import { CopyButton } from './ui/CopyButton';
 import { MetricCard, PageHeader, SectionCard, STATUS_META, StatusToggle } from './ui/DesignSystem';
 
 interface OverviewViewProps {
@@ -17,11 +20,18 @@ interface OverviewViewProps {
   loading: boolean;
   bootstrapping: boolean;
   onNavigate: (tab: string) => void;
-  onOpenExplorerWithLevel: (level: 'ALL' | LogLevel, service?: string) => void;
+  onOpenExplorerWithLevel: (
+    level: 'ALL' | LogLevel,
+    service?: string,
+    viewMode?: 'flat' | 'grouped'
+  ) => void;
+  onOpenActiveIncidents: () => void;
+  onInspectBucketInTimeline: (bucket: TimeSeriesBucket) => void;
   onOpenInvestigation: (id: string) => void;
   onUpdateStatus: (status: InvestigationStatus) => void;
   onRunSample: (sampleId: string) => void;
   onInspectLine: (lineNumber: number) => void;
+  onNotify?: (variant: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
 export function OverviewView({
@@ -32,10 +42,13 @@ export function OverviewView({
   bootstrapping,
   onNavigate,
   onOpenExplorerWithLevel,
+  onOpenActiveIncidents,
+  onInspectBucketInTimeline,
   onOpenInvestigation,
   onUpdateStatus,
   onRunSample,
   onInspectLine,
+  onNotify,
 }: OverviewViewProps) {
   if (bootstrapping) {
     return <DashboardSkeleton />;
@@ -219,19 +232,19 @@ export function OverviewView({
               : 'text-emerald-600 dark:text-emerald-400'
           }
           hoverBorderClass="hover:border-amber-500/70"
-          onClick={() => onNavigate('incidents')}
+          onClick={onOpenActiveIncidents}
         />
         <MetricCard
           label="Error rate"
           value={`${summary.errorRatePercent}%`}
-          meta={`${spikeCount} anomaly spike${spikeCount === 1 ? '' : 's'} · ${errorClusters.length} pattern${errorClusters.length === 1 ? '' : 's'}`}
+          meta={`${spikeCount} spike${spikeCount === 1 ? '' : 's'} · ${errorClusters.length} grouped pattern${errorClusters.length === 1 ? '' : 's'} →`}
           toneClass={
             summary.errorRatePercent > 0
               ? 'text-orange-600 dark:text-orange-400'
               : 'text-emerald-600 dark:text-emerald-400'
           }
           hoverBorderClass="hover:border-orange-500/70"
-          onClick={() => onOpenExplorerWithLevel('ERROR')}
+          onClick={() => onOpenExplorerWithLevel('ERROR', 'ALL', 'grouped')}
         />
       </section>
 
@@ -269,6 +282,14 @@ export function OverviewView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <CopyButton
+              text={() => formatInvestigationSummary(investigation)}
+              label="Copy summary"
+              copiedLabel="Copied"
+              successMessage="Investigation summary copied"
+              onNotify={onNotify}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] px-3 py-1.5 text-xs font-medium text-neutral-800 dark:text-neutral-200 transition-colors hover:border-blue-500 whitespace-nowrap shrink-0"
+            />
             {summary.firstFailure && (
               <button
                 type="button"
@@ -309,7 +330,7 @@ export function OverviewView({
           <ErrorTrendChart
             timeSeries={timeSeries}
             anomalies={anomalies}
-            onSelectBucket={() => onNavigate('incidents')}
+            onSelectBucket={onInspectBucketInTimeline}
           />
         </SectionCard>
 

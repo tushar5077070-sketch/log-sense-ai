@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
-import { ArrowUpDown, MessageSquare, Search } from 'lucide-react';
+import { ArrowUpDown, MessageSquare, Search, X } from 'lucide-react';
 import type { InvestigationRecord, LogLevel, ParsedLogEntry } from '../types/logsense';
+import { CopyButton } from './ui/CopyButton';
 import { EmptyState, MetricCard, PageHeader, SectionCard, SEVERITY_META } from './ui/DesignSystem';
 
 interface ServiceHealthViewProps {
@@ -9,6 +10,7 @@ interface ServiceHealthViewProps {
   onInspectLine: (lineNumber: number) => void;
   onAskAiAboutEvent: (entry: ParsedLogEntry) => void;
   onNavigateUpload: () => void;
+  onNotify?: (variant: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
 type SortField = 'errorRate' | 'errorCount' | 'totalLogs' | 'name';
@@ -32,6 +34,7 @@ export function ServiceHealthView({
   onInspectLine,
   onAskAiAboutEvent,
   onNavigateUpload,
+  onNotify,
 }: ServiceHealthViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'Critical' | 'Degraded' | 'Warning' | 'Healthy'>('ALL');
@@ -260,12 +263,23 @@ export function ServiceHealthView({
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
               <input
                 type="text"
+                data-search-input="true"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Filter services..."
                 aria-label="Filter services"
-                className="w-full rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#0a0c10] py-1.5 pl-8 pr-2.5 font-mono text-xs text-neutral-900 dark:text-[#e6eaf2] placeholder:text-neutral-400 dark:placeholder:text-[#5d687d]"
+                className="w-full rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#0a0c10] py-1.5 pl-8 pr-7 font-mono text-xs text-neutral-900 dark:text-[#e6eaf2] placeholder:text-neutral-400 dark:placeholder:text-[#5d687d] focus:border-blue-500 focus:outline-none"
               />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  aria-label="Clear service filter"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-neutral-400 hover:bg-neutral-200 dark:hover:bg-[#1c212c] hover:text-neutral-900 dark:hover:text-white"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
             </div>
           </div>
         }
@@ -279,45 +293,57 @@ export function ServiceHealthView({
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-[#e3e7ed] dark:border-[#1e2430] bg-[#f9fafb] dark:bg-[#0d1016] text-neutral-500 dark:text-[#8693ab]">
-                  <th className="px-5 py-2.5 font-medium">
+                  <th
+                    className="px-5 py-2.5 font-medium"
+                    aria-sort={sortBy === 'name' ? (sortDesc ? 'descending' : 'ascending') : 'none'}
+                  >
                     <button
                       type="button"
                       onClick={() => toggleSort('name')}
                       className="inline-flex items-center gap-1 hover:text-neutral-900 dark:hover:text-white"
                     >
                       Service
-                      <ArrowUpDown className="h-3 w-3" />
+                      <ArrowUpDown className={`h-3 w-3 ${sortBy === 'name' ? 'text-blue-500' : 'opacity-60'}`} />
                     </button>
                   </th>
                   <th className="px-4 py-2.5 font-medium">Status</th>
-                  <th className="px-4 py-2.5 font-medium min-w-[160px]">
+                  <th
+                    className="px-4 py-2.5 font-medium min-w-[160px]"
+                    aria-sort={sortBy === 'errorRate' ? (sortDesc ? 'descending' : 'ascending') : 'none'}
+                  >
                     <button
                       type="button"
                       onClick={() => toggleSort('errorRate')}
                       className="inline-flex items-center gap-1 hover:text-neutral-900 dark:hover:text-white"
                     >
                       Error rate
-                      <ArrowUpDown className="h-3 w-3" />
+                      <ArrowUpDown className={`h-3 w-3 ${sortBy === 'errorRate' ? 'text-blue-500' : 'opacity-60'}`} />
                     </button>
                   </th>
-                  <th className="px-4 py-2.5 text-right font-medium">
+                  <th
+                    className="px-4 py-2.5 text-right font-medium"
+                    aria-sort={sortBy === 'errorCount' ? (sortDesc ? 'descending' : 'ascending') : 'none'}
+                  >
                     <button
                       type="button"
                       onClick={() => toggleSort('errorCount')}
                       className="inline-flex items-center gap-1 hover:text-neutral-900 dark:hover:text-white"
                     >
                       Err / Crit
-                      <ArrowUpDown className="h-3 w-3" />
+                      <ArrowUpDown className={`h-3 w-3 ${sortBy === 'errorCount' ? 'text-blue-500' : 'opacity-60'}`} />
                     </button>
                   </th>
-                  <th className="px-4 py-2.5 text-right font-medium">
+                  <th
+                    className="px-4 py-2.5 text-right font-medium"
+                    aria-sort={sortBy === 'totalLogs' ? (sortDesc ? 'descending' : 'ascending') : 'none'}
+                  >
                     <button
                       type="button"
                       onClick={() => toggleSort('totalLogs')}
                       className="inline-flex items-center gap-1 hover:text-neutral-900 dark:hover:text-white"
                     >
                       Logs
-                      <ArrowUpDown className="h-3 w-3" />
+                      <ArrowUpDown className={`h-3 w-3 ${sortBy === 'totalLogs' ? 'text-blue-500' : 'opacity-60'}`} />
                     </button>
                   </th>
                   <th className="px-4 py-2.5 font-medium">Top failure signal</th>
@@ -384,6 +410,15 @@ export function ServiceHealthView({
                             >
                               L{row.firstIssueEntry.lineNumber}
                             </button>
+                            <CopyButton
+                              text={row.firstIssueEntry.raw}
+                              iconOnly
+                              title={`Copy top error for ${row.name}`}
+                              ariaLabel={`Copy top error for ${row.name}`}
+                              successMessage={`Copied top error from ${row.name}`}
+                              onNotify={onNotify}
+                              className="rounded border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] p-1 text-neutral-600 dark:text-[#94a0b8] hover:border-blue-500 hover:text-neutral-900 dark:hover:text-white"
+                            />
                             <button
                               type="button"
                               onClick={() => onAskAiAboutEvent(row.firstIssueEntry!)}
@@ -429,13 +464,21 @@ export function ServiceHealthView({
                       {chain.relatedServices.join(' → ')}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onInspectLine(chain.failureLine)}
-                    className="font-mono text-[11px] text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
-                  >
-                    Inspect anchor L{chain.failureLine} →
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <CopyButton
+                      text={`[${chain.failureLevel}] ${chain.failureService} (L${chain.failureLine}): ${chain.failureMessage}\nChain: ${chain.relatedServices.join(' -> ')}\n${chain.summary}`}
+                      label="Copy"
+                      successMessage="Failure chain copied"
+                      onNotify={onNotify}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => onInspectLine(chain.failureLine)}
+                      className="font-mono text-[11px] text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
+                    >
+                      Inspect anchor L{chain.failureLine} →
+                    </button>
+                  </div>
                 </div>
                 <p className="font-mono text-xs text-neutral-700 dark:text-[#b4bfd3] break-words">
                   {chain.failureMessage}

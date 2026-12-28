@@ -1,10 +1,7 @@
-import { useEffect, useState } from 'react';
 import {
   ArrowUpRight,
-  Check,
   ChevronDown,
   ChevronUp,
-  Copy,
   MessageSquare,
   X,
 } from 'lucide-react';
@@ -13,6 +10,7 @@ import type {
   ParsedLogEntry,
   WorkspaceSettings,
 } from '../types/logsense';
+import { CopyButton } from './ui/CopyButton';
 import { SEVERITY_META } from './ui/DesignSystem';
 
 interface EventContextPanelProps {
@@ -28,6 +26,7 @@ interface EventContextPanelProps {
   hasNext?: boolean;
   onPrev?: () => void;
   onNext?: () => void;
+  onNotify?: (variant: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
 function formatTimestamp(ts: string | null, format: 'utc' | 'local'): string {
@@ -51,13 +50,8 @@ export function EventContextPanel({
   hasNext = false,
   onPrev,
   onNext,
+  onNotify,
 }: EventContextPanelProps) {
-  const [copied, setCopied] = useState(false);
-
-  useEffect(() => {
-    setCopied(false);
-  }, [entry.lineNumber]);
-
   const entryIndex = allEntries.findIndex((e) => e.lineNumber === entry.lineNumber);
   const start = entryIndex >= 0 ? Math.max(0, entryIndex - 5) : 0;
   const end = entryIndex >= 0 ? Math.min(allEntries.length, entryIndex + 6) : 0;
@@ -68,16 +62,6 @@ export function EventContextPanel({
       c.failureLine === entry.lineNumber ||
       c.precedingEvents.some((p) => p.lineNumber === entry.lineNumber)
   );
-
-  const handleCopyRaw = async () => {
-    try {
-      await navigator.clipboard.writeText(entry.raw);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Clipboard API unavailable in restricted contexts
-    }
-  };
 
   return (
     <div className="flex h-full flex-col bg-white dark:bg-[#10131a] text-neutral-900 dark:text-[#e6eaf2]">
@@ -174,28 +158,46 @@ export function EventContextPanel({
             <h3 className="text-xs font-semibold text-neutral-800 dark:text-white">
               Original log entry
             </h3>
-            <button
-              type="button"
-              onClick={handleCopyRaw}
-              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-neutral-600 dark:text-[#94a0b8] hover:bg-neutral-100 dark:hover:bg-[#1c212c] hover:text-neutral-900 dark:hover:text-white"
-            >
-              {copied ? (
-                <>
-                  <Check className="h-3 w-3 text-emerald-500" />
-                  Copied
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3 w-3" />
-                  Copy raw
-                </>
-              )}
-            </button>
+            <div className="flex items-center gap-1.5">
+              <CopyButton
+                text={entry.message}
+                label="Message"
+                title="Copy parsed error message"
+                successMessage={`Copied message from line ${entry.lineNumber}`}
+                onNotify={onNotify}
+              />
+              <CopyButton
+                text={entry.raw}
+                label="Copy raw"
+                title="Copy raw log line"
+                successMessage={`Copied raw log line ${entry.lineNumber}`}
+                onNotify={onNotify}
+              />
+            </div>
           </div>
           <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f9fafb] dark:bg-[#0a0c10] p-3 font-mono text-[11px] leading-relaxed text-neutral-800 dark:text-[#e6eaf2]">
             {entry.raw}
           </pre>
         </section>
+
+        {entry.stackTrace && (
+          <section className="space-y-2 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-4">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-neutral-800 dark:text-white">
+                Stack trace
+              </h3>
+              <CopyButton
+                text={entry.stackTrace}
+                label="Copy trace"
+                successMessage="Stack trace copied"
+                onNotify={onNotify}
+              />
+            </div>
+            <pre className="max-h-52 overflow-auto whitespace-pre-wrap break-words rounded-md border border-red-500/25 bg-[#f9fafb] dark:bg-[#0a0c10] p-3 font-mono text-[11px] leading-relaxed text-neutral-800 dark:text-[#e6eaf2]">
+              {entry.stackTrace}
+            </pre>
+          </section>
+        )}
 
         {settings.showNormalizedTemplates && entry.normalizedMessage && (
           <section className="space-y-1.5 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-4">
