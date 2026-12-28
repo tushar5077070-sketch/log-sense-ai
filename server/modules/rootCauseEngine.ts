@@ -86,7 +86,8 @@ function formatEntryForEvidence(e: ParsedLogEntry): string {
         redactText(e.stackTrace.split('\n').slice(0, 6).join(' | ').slice(0, 480))
       )}`
     : '';
-  return `L${e.lineNumber} | ${e.timestamp ?? 'NO_TS'} | ${e.level} | ${e.service}${metaSuffix} | ${msg}${stack}`;
+  const safeService = sanitizeForPromptEvidence(redactText(e.service));
+  return `L${e.lineNumber} | ${sanitizeForPromptEvidence(e.timestamp ?? 'NO_TS')} | ${sanitizeForPromptEvidence(e.level)} | ${safeService}${metaSuffix} | ${msg}${stack}`;
 }
 
 /**
@@ -104,7 +105,7 @@ export function buildEvidenceDossier(
   const validLineNumbers = new Set<number>();
 
   const summaryLines: string[] = [
-    `File: ${sanitizeForPromptEvidence(fileName)}`,
+    `File: ${sanitizeForPromptEvidence(redactText(fileName))}`,
     `Detected Format: ${summary.formatDetection?.label ?? 'Unknown'}${
       summary.formatDetection?.confidence !== undefined
         ? ` (confidence=${summary.formatDetection.confidence}%)`
@@ -118,7 +119,7 @@ export function buildEvidenceDossier(
       summary.services.length > 0
         ? summary.services
             .slice(0, 12)
-            .map((s) => `${s.name} (${s.count} logs, ${s.errorCount} errors)`)
+            .map((s) => `${sanitizeForPromptEvidence(redactText(s.name))} (${s.count} logs, ${s.errorCount} errors)`)
             .join(', ')
         : 'None'
     }`,
@@ -150,7 +151,9 @@ export function buildEvidenceDossier(
     new Set(entries.map((e) => e.errorCode).filter((c): c is string => Boolean(c)))
   ).slice(0, 12);
   if (uniqueErrorCodes.length > 0) {
-    summaryLines.push(`Observed Error Codes: ${uniqueErrorCodes.join(', ')}`);
+    summaryLines.push(
+      `Observed Error Codes: ${uniqueErrorCodes.map((c) => sanitizeForPromptEvidence(redactText(c))).join(', ')}`
+    );
   }
 
   const summaryText = summaryLines.join('\n');
@@ -166,7 +169,7 @@ export function buildEvidenceDossier(
                 : '';
             const stackNote = c.hasStackTrace ? ', hasStackTrace' : '';
             for (const ln of c.sampleLines.slice(0, 5)) validLineNumbers.add(ln);
-            return `${i + 1}. [${c.level}] (${c.count}x, ${c.percentage}%, ${c.similarityGroup}${dupeNote}${stackNote}) Services=[${c.services.join(', ')}] Lines=[${c.sampleLines.slice(0, 5).map((l) => `L${l}`).join(', ')}] Sample="${sanitizeForPromptEvidence(redactText(c.sampleMessage.slice(0, 220)))}"`;
+            return `${i + 1}. [${c.level}] (${c.count}x, ${c.percentage}%, ${c.similarityGroup}${dupeNote}${stackNote}) Services=[${c.services.map((s) => sanitizeForPromptEvidence(redactText(s))).join(', ')}] Lines=[${c.sampleLines.slice(0, 5).map((l) => `L${l}`).join(', ')}] Sample="${sanitizeForPromptEvidence(redactText(c.sampleMessage.slice(0, 220)))}"`;
           })
           .join('\n')
       : 'No recurring ERROR or WARNING clusters detected.';
@@ -192,10 +195,10 @@ export function buildEvidenceDossier(
             const preLines = ch.precedingEvents
               .map((p) => {
                 validLineNumbers.add(p.lineNumber);
-                return `    - L${p.lineNumber} [${p.level}] (${p.service}${p.deltaSeconds !== null ? `, -${p.deltaSeconds}s` : ''}): ${sanitizeForPromptEvidence(redactText(p.message.slice(0, 180)))}`;
+                return `    - L${p.lineNumber} [${p.level}] (${sanitizeForPromptEvidence(redactText(p.service))}${p.deltaSeconds !== null ? `, -${p.deltaSeconds}s` : ''}): ${sanitizeForPromptEvidence(redactText(p.message.slice(0, 180)))}`;
               })
               .join('\n');
-            return `Chain ${ch.id} (confidence=${ch.confidenceScore}%, services=[${ch.relatedServices.join(', ')}]):\n  Anchor L${ch.failureLine} [${ch.failureLevel}] (${ch.failureService} @ ${ch.failureTimestamp ?? 'N/A'}): ${sanitizeForPromptEvidence(redactText(ch.failureMessage))}\n  Preceding Signals:\n${preLines || '    - None'}`;
+            return `Chain ${ch.id} (confidence=${ch.confidenceScore}%, services=[${ch.relatedServices.map((s) => sanitizeForPromptEvidence(redactText(s))).join(', ')}]):\n  Anchor L${ch.failureLine} [${ch.failureLevel}] (${sanitizeForPromptEvidence(redactText(ch.failureService))} @ ${ch.failureTimestamp ?? 'N/A'}): ${sanitizeForPromptEvidence(redactText(ch.failureMessage))}\n  Preceding Signals:\n${preLines || '    - None'}`;
           })
           .join('\n\n')
       : 'No multi-step correlation chains detected.';
@@ -209,7 +212,7 @@ export function buildEvidenceDossier(
               validLineNumbers.add(e.lineNumber);
               return `    - ${formatEntryForEvidence(e)}`;
             });
-            return `Trace ${sanitizeForPromptEvidence(g.traceId)} (${g.events.length} events):\n${lines.join('\n')}`;
+            return `Trace ${sanitizeForPromptEvidence(redactText(g.traceId))} (${g.events.length} events):\n${lines.join('\n')}`;
           })
           .join('\n\n')
       : 'No trace-ID correlated failure sequences found.';

@@ -793,7 +793,7 @@ export function reconstructIncidentTimeline(
  */
 function escapeCsvCell(value: unknown): string {
   let str = String(value ?? '');
-  if (/^[=+\-@\t\r]/.test(str)) {
+  if (/^[=+\-@\t\r]|^\s+[=+\-@]/.test(str)) {
     str = `'${str}`;
   }
   return `"${str.replace(/"/g, '""')}"`;

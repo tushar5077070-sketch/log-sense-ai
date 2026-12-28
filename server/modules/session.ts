@@ -131,21 +131,6 @@ export function csrfOriginCheck(
     return;
   }
 
-  const origin = req.headers.origin;
-  if (!origin) {
-    // Non-browser API clients (or same-origin requests omitting Origin) pass through
-    next();
-    return;
-  }
-
-  let originHost = '';
-  try {
-    originHost = new URL(origin).host.toLowerCase();
-  } catch {
-    res.status(403).json({ error: 'Invalid request origin.' });
-    return;
-  }
-
   const forwardedHost = req.headers['x-forwarded-host'];
   const rawHost =
     typeof forwardedHost === 'string' && forwardedHost.trim()
@@ -153,9 +138,43 @@ export function csrfOriginCheck(
       : req.headers.host ?? '';
   const expectedHost = rawHost.toLowerCase();
 
-  if (expectedHost && originHost !== expectedHost) {
-    res.status(403).json({ error: 'Cross-origin state-changing request rejected.' });
+  // Block explicit cross-site browser requests regardless of Origin presence
+  const secFetchSite = req.headers['sec-fetch-site'];
+  if (typeof secFetchSite === 'string' && secFetchSite.toLowerCase() === 'cross-site') {
+    res.status(403).json({ error: 'Cross-site state-changing request rejected.' });
     return;
+  }
+
+  const origin = req.headers.origin;
+  if (origin) {
+    let originHost = '';
+    try {
+      originHost = new URL(origin).host.toLowerCase();
+    } catch {
+      res.status(403).json({ error: 'Invalid request origin.' });
+      return;
+    }
+    if (expectedHost && originHost !== expectedHost) {
+      res.status(403).json({ error: 'Cross-origin state-changing request rejected.' });
+      return;
+    }
+    next();
+    return;
+  }
+
+  // When Origin is omitted, verify Referer host if provided
+  const referer = req.headers.referer;
+  if (referer && expectedHost) {
+    try {
+      const refHost = new URL(referer).host.toLowerCase();
+      if (refHost !== expectedHost) {
+        res.status(403).json({ error: 'Cross-origin state-changing request rejected.' });
+        return;
+      }
+    } catch {
+      res.status(403).json({ error: 'Invalid request referer.' });
+      return;
+    }
   }
 
   next();

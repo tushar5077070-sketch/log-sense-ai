@@ -211,6 +211,9 @@ export interface RootCauseReport {
 export interface RedactionSummary {
   redactionCount: number;
   redactionTypes: string[];
+  secretCount?: number;
+  piiCount?: number;
+  promptInjectionSignals?: number;
 }
 
 export interface LogSummaryStats {

@@ -22,6 +22,7 @@ export interface ParseOptions {
 }
 
 export const DEFAULT_MAX_LINES = 150000;
+export const MAX_LINE_LENGTH = 65536;
 
 const FORMAT_LABELS: Record<LogFormatType, string> = {
   'json-lines': 'JSON Lines (NDJSON)',
@@ -200,7 +201,7 @@ export function normalizeMessageTemplate(message: string): string {
     .replace(/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/g, '<IP>')
     .replace(/\b0x[0-9a-f]+\b/gi, '<HEX>')
     .replace(/\b[0-9a-f]{16,}\b/gi, '<HASH>')
-    .replace(/(["'])(?:(?=(\\?))\2.)*?\1/g, '<STR>')
+    .replace(/"(?:\\.|[^"\\]){0,200}"|'(?:\\.|[^'\\]){0,200}'/g, '<STR>')
     .replace(/\b(trace_id|request_id|req_id|span_id|correlation_id|session_id|user_id|order_id|job_id|job)=([^\s,;]+)/gi, '$1=<ID>')
     .replace(/\/([a-zA-Z_-]+)\/\d{2,}\b/g, '/$1/<NUM>')
     .replace(/\b\d+(?:\.\d+)?(?:ns|us|ms|s|m|h|KB|MB|GB|TB|bytes|%)?\b/g, '<NUM>')
@@ -293,7 +294,12 @@ function getNestedValue(obj: Record<string, unknown>, pathExpr: string): unknown
   const parts = pathExpr.split('.');
   let curr: unknown = obj;
   for (const part of parts) {
-    if (curr && typeof curr === 'object' && !Array.isArray(curr) && part in curr) {
+    if (
+      curr &&
+      typeof curr === 'object' &&
+      !Array.isArray(curr) &&
+      Object.prototype.hasOwnProperty.call(curr, part)
+    ) {
       curr = (curr as Record<string, unknown>)[part];
     } else {
       return undefined;
@@ -1182,7 +1188,12 @@ class IncrementalLineParser {
       return;
     }
 
-    const trimmed = raw.trim();
+    const safeRaw =
+      raw.length > MAX_LINE_LENGTH
+        ? `${raw.slice(0, MAX_LINE_LENGTH)} [LINE_TRUNCATED]`
+        : raw;
+    const trimmed = safeRaw.trim();
+    raw = safeRaw;
 
     // If collecting a pretty-printed multi-line JSON object
     if (this.pendingJsonLines.length > 0) {

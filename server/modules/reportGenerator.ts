@@ -7,6 +7,10 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function stripPdfControlChars(text: string): string {
+  return text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
+}
+
 /**
  * Streams a structured multi-section PDF investigation report using PDFKit.
  */
@@ -14,11 +18,12 @@ export function buildInvestigationPdfBuffer(
   record: InvestigationRecord
 ): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    const safeTitle = stripPdfControlChars(record.fileName).slice(0, 140);
     const doc = new PDFDocument({
       size: 'A4',
       margin: 48,
       info: {
-        Title: `LogSense AI Investigation Report - ${record.fileName}`,
+        Title: `LogSense AI Investigation Report - ${safeTitle}`,
         Author: 'LogSense AI',
         Subject: 'Application Log Analysis & Root Cause Report',
       },

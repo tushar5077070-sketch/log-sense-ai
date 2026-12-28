@@ -18,6 +18,7 @@ import {
   type IncidentFingerprintSource,
   type StoredMatchVerification,
 } from './incidentIntelligence.ts';
+import { redactText } from './secretRedactor.ts';
 
 const MAX_STORED_ENTRIES = 5000;
 
@@ -76,14 +77,19 @@ function resolveWritableDataDir(): string {
   const primary = path.resolve(process.cwd(), 'data');
   try {
     if (!fs.existsSync(primary)) {
-      fs.mkdirSync(primary, { recursive: true });
+      fs.mkdirSync(primary, { recursive: true, mode: 0o700 });
+    }
+    try {
+      fs.chmodSync(primary, 0o700);
+    } catch {
+      // Ignore chmod failures on filesystems that do not support POSIX modes
     }
     fs.accessSync(primary, fs.constants.W_OK);
     return primary;
   } catch {
     const fallback = path.join('/tmp', 'logsense-data');
     if (!fs.existsSync(fallback)) {
-      fs.mkdirSync(fallback, { recursive: true });
+      fs.mkdirSync(fallback, { recursive: true, mode: 0o700 });
     }
     return fallback;
   }
@@ -97,8 +103,14 @@ function getDb(): DatabaseSync {
   const dataDir = resolveWritableDataDir();
   const dbPath = path.join(dataDir, 'logsense.db');
   const db = new DatabaseSync(dbPath);
+  try {
+    fs.chmodSync(dbPath, 0o600);
+  } catch {
+    // Ignore chmod failures on filesystems that do not support POSIX modes
+  }
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA secure_delete = ON;');
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS investigations (
@@ -511,17 +523,18 @@ export function findSimilarInvestigations(
   ownerId: string,
   currentId: string,
   probableRootCause: string,
-  clusterTemplates: string[]
+  clusterTemplates: string[],
+  orgId: string = ownerId
 ): RelatedInvestigationRef[] {
   const db = getDb();
   const stmt = db.prepare(`
     SELECT id, file_name, created_at, probable_root_cause, payload_json
     FROM investigations
-    WHERE owner_id = ? AND id != ?
+    WHERE owner_id = ? AND org_id = ? AND id != ?
     ORDER BY created_at DESC
     LIMIT 30
   `);
-  const rows = stmt.all(ownerId, currentId) as Array<{
+  const rows = stmt.all(ownerId, orgId, currentId) as Array<{
     id: string;
     file_name: string;
     created_at: string;
@@ -664,8 +677,12 @@ export function saveMatchVerification(params: {
   if (Number(countRow?.c ?? 0) !== 2) return null;
 
   const verifiedAt = new Date().toISOString();
-  const cleanNote = params.note?.trim() ? params.note.trim().slice(0, 600) : null;
-  const cleanBy = params.verifiedBy?.trim() ? params.verifiedBy.trim().slice(0, 120) : null;
+  const cleanNote = params.note?.trim()
+    ? redactText(params.note.trim().slice(0, 600))
+    : null;
+  const cleanBy = params.verifiedBy?.trim()
+    ? redactText(params.verifiedBy.trim().slice(0, 120))
+    : null;
 
   if (verdict === 'unverified') {
     db.prepare(`
@@ -789,12 +806,12 @@ export function updateInvestigationKnowledge(
   const hasRootPatch = patch.verifiedRootCause !== undefined;
   const cleanRoot = hasRootPatch
     ? patch.verifiedRootCause?.trim()
-      ? patch.verifiedRootCause.trim().slice(0, 2000)
+      ? redactText(patch.verifiedRootCause.trim().slice(0, 2000))
       : null
     : current.verifiedRootCause;
   const nextVerifiedBy = hasRootPatch
     ? cleanRoot
-      ? (patch.verifiedBy?.trim().slice(0, 120) || current.verifiedBy || 'Engineer')
+      ? (redactText(patch.verifiedBy?.trim().slice(0, 120) ?? '') || current.verifiedBy || 'Engineer')
       : null
     : current.verifiedBy;
   const nextVerifiedAt = hasRootPatch ? (cleanRoot ? now : null) : current.verifiedAt;
@@ -802,12 +819,12 @@ export function updateInvestigationKnowledge(
   const hasResPatch = patch.approvedResolution !== undefined;
   const cleanRes = hasResPatch
     ? patch.approvedResolution?.trim()
-      ? patch.approvedResolution.trim().slice(0, 3000)
+      ? redactText(patch.approvedResolution.trim().slice(0, 3000))
       : null
     : current.approvedResolution;
   const nextResBy = hasResPatch
     ? cleanRes
-      ? (patch.resolutionApprovedBy?.trim().slice(0, 120) || current.resolutionApprovedBy || 'Engineer')
+      ? (redactText(patch.resolutionApprovedBy?.trim().slice(0, 120) ?? '') || current.resolutionApprovedBy || 'Engineer')
       : null
     : current.resolutionApprovedBy;
   const nextResAt = hasResPatch ? (cleanRes ? now : null) : current.resolutionApprovedAt;
@@ -914,17 +931,18 @@ export function updateInvestigationStatus(
 }
 
 /**
- * Appends a chat message for an existing investigation owned by ownerId.
+ * Appends a chat message for an existing investigation owned by (ownerId, orgId).
  */
 export function saveChatMessage(
   investigationId: string,
   ownerId: string,
-  msg: ChatMessage
+  msg: ChatMessage,
+  orgId: string = ownerId
 ): boolean {
   const db = getDb();
   const ownership = db
-    .prepare(`SELECT 1 FROM investigations WHERE id = ? AND owner_id = ?`)
-    .get(investigationId, ownerId);
+    .prepare(`SELECT 1 FROM investigations WHERE id = ? AND owner_id = ? AND org_id = ?`)
+    .get(investigationId, ownerId, orgId);
   if (!ownership) return false;
 
   const meta: StoredChatMeta = {
@@ -954,13 +972,17 @@ export function saveChatMessage(
 }
 
 /**
- * Clears conversation history inside a single investigation owned by ownerId.
+ * Clears conversation history inside a single investigation owned by (ownerId, orgId).
  */
-export function clearChatMessages(investigationId: string, ownerId: string): boolean {
+export function clearChatMessages(
+  investigationId: string,
+  ownerId: string,
+  orgId: string = ownerId
+): boolean {
   const db = getDb();
   const ownership = db
-    .prepare(`SELECT 1 FROM investigations WHERE id = ? AND owner_id = ?`)
-    .get(investigationId, ownerId);
+    .prepare(`SELECT 1 FROM investigations WHERE id = ? AND owner_id = ? AND org_id = ?`)
+    .get(investigationId, ownerId, orgId);
   if (!ownership) return false;
 
   db.prepare(`DELETE FROM chat_messages WHERE investigation_id = ?`).run(investigationId);
@@ -968,18 +990,57 @@ export function clearChatMessages(investigationId: string, ownerId: string): boo
 }
 
 /**
- * Updates the root cause report on an existing investigation owned by ownerId.
+ * Updates the root cause report on an existing investigation owned by (ownerId, orgId).
  */
-export function updateInvestigationReport(record: InvestigationRecord, ownerId: string): void {
-  saveInvestigation(record, ownerId);
+export function updateInvestigationReport(
+  record: InvestigationRecord,
+  ownerId: string,
+  orgId: string = ownerId
+): void {
+  saveInvestigation(record, ownerId, orgId);
 }
 
 /**
- * Deletes an investigation by ID scoped strictly to ownerId.
+ * Deletes an investigation by ID scoped strictly to (ownerId, orgId).
  */
-export function deleteInvestigation(id: string, ownerId: string): boolean {
+export function deleteInvestigation(
+  id: string,
+  ownerId: string,
+  orgId: string = ownerId
+): boolean {
   const db = getDb();
-  const stmt = db.prepare(`DELETE FROM investigations WHERE id = ? AND owner_id = ?`);
-  const res = stmt.run(id, ownerId);
+  const stmt = db.prepare(
+    `DELETE FROM investigations WHERE id = ? AND owner_id = ? AND org_id = ?`
+  );
+  const res = stmt.run(id, ownerId, orgId);
   return Number(res.changes ?? 0) > 0;
+}
+
+/**
+ * Deletes all investigations (and cascaded chat messages & verifications)
+ * strictly within (ownerId, orgId).
+ */
+export function deleteAllInvestigations(
+  ownerId: string,
+  orgId: string = ownerId
+): number {
+  const db = getDb();
+  const res = db
+    .prepare(`DELETE FROM investigations WHERE owner_id = ? AND org_id = ?`)
+    .run(ownerId, orgId);
+  return Number(res.changes ?? 0);
+}
+
+/**
+ * Purges expired investigations older than maxAgeDays across the database
+ * to enforce configurable data retention policies.
+ */
+export function purgeExpiredInvestigations(maxAgeDays: number): number {
+  if (!Number.isFinite(maxAgeDays) || maxAgeDays <= 0) return 0;
+  const db = getDb();
+  const cutoffIso = new Date(Date.now() - maxAgeDays * 86_400_000).toISOString();
+  const res = db
+    .prepare(`DELETE FROM investigations WHERE created_at < ?`)
+    .run(cutoffIso);
+  return Number(res.changes ?? 0);
 }

@@ -17,12 +17,14 @@ import type {
 import { answerLogQuestion, generateRootCauseAnalysis } from './server/modules/aiAnalyzer.ts';
 import {
   clearChatMessages,
+  deleteAllInvestigations,
   deleteInvestigation,
   findSimilarInvestigations,
   getInvestigationById,
   listIncidentFingerprints,
   listInvestigations,
   listMatchVerifications,
+  purgeExpiredInvestigations,
   saveChatMessage,
   saveInvestigation,
   saveMatchVerification,
@@ -38,6 +40,7 @@ import {
   findSimilarIncidentMatches,
   INCIDENT_CATEGORIES,
 } from './server/modules/incidentIntelligence.ts';
+import { createRateLimiter } from './server/modules/rateLimiter.ts';
 import {
   csrfOriginCheck,
   getRequestOrgId,
@@ -55,7 +58,12 @@ import {
 } from './server/modules/patternDetector.ts';
 import { buildInvestigationPdfBuffer } from './server/modules/reportGenerator.ts';
 import { listSampleLogs, readSampleLogContent } from './server/modules/sampleLogs.ts';
-import { redactText } from './server/modules/secretRedactor.ts';
+import {
+  createRedactionTracker,
+  redactText,
+  StreamingRedactor,
+  toRedactionSummary,
+} from './server/modules/secretRedactor.ts';
 import {
   formatTimelineAsCsv,
   formatTimelineAsJson,
@@ -73,11 +81,32 @@ const ALLOWED_EXTENSIONS = new Set(['.log', '.txt', '.csv', '.json', '.jsonl', '
 const SUPPORTED_EXT_LIST = Array.from(ALLOWED_EXTENSIONS);
 const VALID_STATUSES = new Set<InvestigationStatus>(['open', 'investigating', 'resolved']);
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DEFAULT_RETENTION_DAYS = Number(process.env.DATA_RETENTION_DAYS) || 30;
+
+function isValidUuid(id: unknown): id is string {
+  return typeof id === 'string' && UUID_RE.test(id);
+}
+
+function sanitizeFileName(rawName: string, fallback = 'application.log'): string {
+  const base = path.basename(String(rawName || fallback));
+  const cleaned = base
+    .replace(/[\u0000-\u001F\u007F"\\/:*?<>|]/g, '_')
+    .replace(/^\.+/, '')
+    .trim()
+    .slice(0, 180);
+  if (!cleaned) return fallback;
+  return cleaned;
+}
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
     fileSize: MAX_UPLOAD_BYTES,
     files: 1,
+    fields: 5,
+    fieldSize: 64 * 1024,
+    parts: 6,
   },
 });
 
@@ -89,11 +118,17 @@ function isGeminiConfigured(): boolean {
 const BINARY_SIGNATURES: Array<{ label: string; bytes: number[] }> = [
   { label: 'PDF document', bytes: [0x25, 0x50, 0x44, 0x46, 0x2d] },
   { label: 'ZIP / Office archive', bytes: [0x50, 0x4b, 0x03, 0x04] },
+  { label: 'RAR archive', bytes: [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07] },
+  { label: '7-Zip archive', bytes: [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c] },
   { label: 'PNG image', bytes: [0x89, 0x50, 0x4e, 0x47] },
   { label: 'JPEG image', bytes: [0xff, 0xd8, 0xff] },
   { label: 'GIF image', bytes: [0x47, 0x49, 0x46, 0x38] },
   { label: 'GZIP archive', bytes: [0x1f, 0x8b] },
   { label: 'ELF executable', bytes: [0x7f, 0x45, 0x4c, 0x46] },
+  { label: 'Windows PE executable', bytes: [0x4d, 0x5a] },
+  { label: 'WebAssembly binary', bytes: [0x00, 0x61, 0x73, 0x6d] },
+  { label: 'SQLite database', bytes: [0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66] },
+  { label: 'Mach-O executable (64-bit)', bytes: [0xcf, 0xfa, 0xed, 0xfe] },
 ];
 
 function validateLogBuffer(buffer: Buffer, originalName: string): Buffer {
@@ -105,6 +140,9 @@ function validateLogBuffer(buffer: Buffer, originalName: string): Buffer {
   }
   if (buffer.byteLength === 0) {
     throw new Error('The uploaded file is empty.');
+  }
+  if (buffer.byteLength > MAX_UPLOAD_BYTES) {
+    throw new Error('File too large. Uploaded file exceeds the 15 MB size limit.');
   }
 
   // Reject well-known binary magic headers even if renamed to .log/.txt/.json
@@ -119,34 +157,33 @@ function validateLogBuffer(buffer: Buffer, originalName: string): Buffer {
     }
   }
 
-  const sampleSlice = buffer.subarray(0, Math.min(buffer.byteLength, 16384));
-  if (sampleSlice.includes(0)) {
-    throw new Error(
-      'Binary files are not supported. Please upload UTF-8 text logs (.log, .txt, .csv, .json, .jsonl, .ndjson).'
-    );
-  }
-
-  // Count non-printable control bytes (excluding tab, LF, CR, FF)
+  // Scan the ENTIRE buffer for NUL bytes and excessive control bytes to defeat polyglot payloads
   let controlCount = 0;
-  for (let i = 0; i < sampleSlice.length; i++) {
-    const b = sampleSlice[i];
-    if ((b < 0x09) || (b > 0x0d && b < 0x20 && b !== 0x1b)) {
+  for (let i = 0; i < buffer.byteLength; i++) {
+    const b = buffer[i];
+    if (b === 0) {
+      throw new Error(
+        'Binary files are not supported. Please upload UTF-8 text logs (.log, .txt, .csv, .json, .jsonl, .ndjson).'
+      );
+    }
+    if (b < 0x09 || (b > 0x0d && b < 0x20 && b !== 0x1b)) {
       controlCount++;
     }
   }
-  if (sampleSlice.length > 0 && controlCount / sampleSlice.length > 0.05) {
+  if (controlCount / buffer.byteLength > 0.05) {
     throw new Error(
       'File contains excessive non-printable binary characters. Please upload UTF-8 text or JSON logs.'
     );
   }
 
-  // Validate UTF-8 encoding across the sample slice (avoid cutting mid-character at the end)
-  const checkSlice =
-    buffer.byteLength > sampleSlice.length
-      ? sampleSlice.subarray(0, Math.max(0, sampleSlice.length - 4))
-      : sampleSlice;
+  // Validate UTF-8 encoding across the entire buffer using streaming fatal decoding
   try {
-    new TextDecoder('utf-8', { fatal: true }).decode(checkSlice);
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    for (let offset = 0; offset < buffer.byteLength; offset += STREAM_CHUNK_BYTES) {
+      const end = Math.min(buffer.byteLength, offset + STREAM_CHUNK_BYTES);
+      decoder.decode(buffer.subarray(offset, end), { stream: end < buffer.byteLength });
+    }
+    decoder.decode();
   } catch {
     throw new Error(
       'Unsupported character encoding. Please convert the log file to UTF-8 and try again.'
@@ -158,7 +195,7 @@ function validateLogBuffer(buffer: Buffer, originalName: string): Buffer {
 
 async function* chunkBufferLines(
   buffer: Buffer,
-  tracker: { count: number; types: Set<string> }
+  scrubber: StreamingRedactor
 ): AsyncGenerator<string> {
   const decoder = new TextDecoder('utf-8');
   let carry = '';
@@ -169,12 +206,12 @@ async function* chunkBufferLines(
     const lines = combined.split('\n');
     carry = lines.pop() ?? '';
     if (lines.length > 0) {
-      yield lines.map((line) => redactText(line, tracker)).join('\n') + '\n';
+      yield lines.map((line) => scrubber.redactLine(line)).join('\n') + '\n';
     }
   }
   const tail = carry + decoder.decode();
   if (tail.length > 0) {
-    yield redactText(tail, tracker);
+    yield scrubber.redactLine(tail);
   }
 }
 
@@ -201,7 +238,8 @@ async function runFullAnalysisPipeline(params: {
     `Validating ${fileName} (${(fileSizeBytes / 1024).toFixed(1)} KB) and redacting sensitive tokens`,
     14
   );
-  const redactionTracker = { count: 0, types: new Set<string>() };
+  const redactionTracker = createRedactionTracker();
+  const scrubber = new StreamingRedactor(redactionTracker);
 
   onProgress?.(
     'parsing',
@@ -210,7 +248,7 @@ async function runFullAnalysisPipeline(params: {
     28
   );
   const parsed = await parseLogStream(
-    chunkBufferLines(rawBuffer, redactionTracker),
+    chunkBufferLines(rawBuffer, scrubber),
     fileName,
     {
       onChunk: ({ linesProcessed }) => {
@@ -225,10 +263,7 @@ async function runFullAnalysisPipeline(params: {
       },
     }
   );
-  const redaction = {
-    redactionCount: redactionTracker.count,
-    redactionTypes: Array.from(redactionTracker.types),
-  };
+  const redaction = toRedactionSummary(redactionTracker);
 
   const errorClusters = clusterErrorPatterns(parsed.entries);
   const duplicateSummary = summarizeDuplicates(parsed.entries, errorClusters);
@@ -357,8 +392,11 @@ async function runFullAnalysisPipeline(params: {
 
 function formatApiError(err: unknown): { status: number; message: string } {
   const msg = err instanceof Error ? err.message : 'Unexpected server error';
-  if (/file too large/i.test(msg)) {
-    return { status: 413, message: 'Uploaded file exceeds the 15 MB size limit.' };
+  if (/file too large|entity too large/i.test(msg)) {
+    return { status: 413, message: 'Uploaded payload exceeds the 15 MB size limit.' };
+  }
+  if (/unexpected field|too many (parts|files|fields)/i.test(msg)) {
+    return { status: 400, message: 'Invalid multipart upload request.' };
   }
   if (/PERMISSION_DENIED|403/i.test(msg)) {
     return {
@@ -388,7 +426,12 @@ function formatApiError(err: unknown): { status: number; message: string } {
   ) {
     return { status: 400, message: msg };
   }
-  return { status: 500, message: msg };
+  // Never expose internal SQLite errors, stack traces, or filesystem paths to clients
+  console.error('[LogSense API Error]', redactText(msg));
+  return {
+    status: 500,
+    message: 'An unexpected server error occurred. Please try again.',
+  };
 }
 
 function wantsNdjsonStream(req: Request): boolean {
@@ -433,14 +476,87 @@ async function handleStreamableAnalysis(
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '5mb' }));
-  app.use('/api', sessionMiddleware, csrfOriginCheck);
+  app.disable('x-powered-by');
+
+  // Security headers (intentionally omits X-Frame-Options to permit preview iframe embedding)
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.setHeader(
+      'Permissions-Policy',
+      'camera=(), microphone=(), geolocation=(), payment=()'
+    );
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    next();
+  });
+
+  // Enforce retention policy on boot and once every 12 hours
+  if (DEFAULT_RETENTION_DAYS > 0) {
+    try {
+      const purged = purgeExpiredInvestigations(DEFAULT_RETENTION_DAYS);
+      if (purged > 0) {
+        console.log(`[LogSense Retention] Purged ${purged} expired investigation(s).`);
+      }
+    } catch (err) {
+      console.error('[LogSense Retention Error]', err instanceof Error ? err.message : 'error');
+    }
+    const retentionTimer = setInterval(() => {
+      try {
+        purgeExpiredInvestigations(DEFAULT_RETENTION_DAYS);
+      } catch {
+        // Ignore transient cleanup failure
+      }
+    }, 12 * 60 * 60 * 1000);
+    if (typeof retentionTimer.unref === 'function') {
+      retentionTimer.unref();
+    }
+  }
+
+  // Tiered API rate limiters
+  const readLimiter = createRateLimiter({
+    name: 'read',
+    windowMs: 60_000,
+    maxRequests: 120,
+  });
+  const mutationLimiter = createRateLimiter({
+    name: 'mutation',
+    windowMs: 60_000,
+    maxRequests: 40,
+  });
+  const analysisLimiter = createRateLimiter({
+    name: 'analysis',
+    windowMs: 60_000,
+    maxRequests: 12,
+  });
+  const chatLimiter = createRateLimiter({
+    name: 'chat',
+    windowMs: 60_000,
+    maxRequests: 20,
+  });
+  const exportLimiter = createRateLimiter({
+    name: 'export',
+    windowMs: 60_000,
+    maxRequests: 20,
+  });
+
+  // Higher JSON cap strictly for /api/analyze/paste; compact 1 MB cap for all other routes
+  app.use('/api/analyze/paste', express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: '1mb' }));
+  app.use('/api', sessionMiddleware, csrfOriginCheck, (req: Request, res: Response, next: NextFunction) => {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      readLimiter(req, res, next);
+      return;
+    }
+    next();
+  });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
       geminiConfigured: isGeminiConfigured(),
       maxUploadMb: 15,
+      retentionDays: DEFAULT_RETENTION_DAYS,
       supportedExtensions: SUPPORTED_EXT_LIST,
     });
   });
@@ -451,6 +567,7 @@ async function startServer() {
 
   app.post(
     '/api/analyze/upload',
+    analysisLimiter,
     upload.single('file'),
     async (req: Request, res: Response) => {
       try {
@@ -458,15 +575,15 @@ async function startServer() {
           res.status(400).json({ error: 'No log file was provided.' });
           return;
         }
-        const rawBuffer = validateLogBuffer(req.file.buffer, req.file.originalname);
+        const safeName = sanitizeFileName(req.file.originalname);
+        const rawBuffer = validateLogBuffer(req.file.buffer, safeName);
         const forceLocalMode = req.body?.mode === 'local';
-        const fileName = path.basename(req.file.originalname);
         const fileSizeBytes = req.file.size;
 
         await handleStreamableAnalysis(req, res, (onProgress) =>
           runFullAnalysisPipeline({
             rawBuffer,
-            fileName,
+            fileName: safeName,
             fileSizeBytes,
             ownerId: getRequestSessionId(req),
             forceLocalMode,
@@ -485,7 +602,7 @@ async function startServer() {
       const content = typeof req.body?.content === 'string' ? req.body.content : '';
       const rawName =
         typeof req.body?.fileName === 'string' && req.body.fileName.trim()
-          ? path.basename(req.body.fileName.trim())
+          ? sanitizeFileName(req.body.fileName.trim(), 'pasted_application.log')
           : 'pasted_application.log';
       const forceLocalMode = req.body?.mode === 'local';
 
@@ -502,6 +619,7 @@ async function startServer() {
 
       const ext = path.extname(rawName).toLowerCase();
       const safeName = ALLOWED_EXTENSIONS.has(ext) ? rawName : `${rawName}.log`;
+      validateLogBuffer(buf, safeName);
 
       await handleStreamableAnalysis(req, res, (onProgress) =>
         runFullAnalysisPipeline({
@@ -519,7 +637,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/analyze/sample/:sampleId', async (req: Request, res: Response) => {
+  app.post('/api/analyze/sample/:sampleId', analysisLimiter, async (req: Request, res: Response) => {
     try {
       const sample = readSampleLogContent(String(req.params.sampleId));
       if (!sample) {
@@ -670,6 +788,41 @@ async function startServer() {
     }
   });
 
+  app.delete('/api/investigations', mutationLimiter, (req: Request, res: Response) => {
+    try {
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const deletedCount = deleteAllInvestigations(ownerId, orgId);
+      res.json({ ok: true, deletedCount });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // Reject malformed UUID path params across all /api/investigations/:id routes early
+  app.param('id', (_req: Request, res: Response, next: NextFunction, val: string) => {
+    if (!isValidUuid(val)) {
+      res.status(400).json({ error: 'Invalid investigation identifier.' });
+      return;
+    }
+    next();
+  });
+  app.param('otherId', (_req: Request, res: Response, next: NextFunction, val: string) => {
+    if (!isValidUuid(val)) {
+      res.status(400).json({ error: 'Invalid comparison investigation identifier.' });
+      return;
+    }
+    next();
+  });
+  app.param('targetId', (_req: Request, res: Response, next: NextFunction, val: string) => {
+    if (!isValidUuid(val)) {
+      res.status(400).json({ error: 'Invalid target investigation identifier.' });
+      return;
+    }
+    next();
+  });
+
   app.get('/api/investigations/:id', (req: Request, res: Response) => {
     try {
       const ownerId = getRequestSessionId(req);
@@ -693,7 +846,7 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/investigations/:id/knowledge', (req: Request, res: Response) => {
+  app.patch('/api/investigations/:id/knowledge', mutationLimiter, (req: Request, res: Response) => {
     try {
       const ownerId = getRequestSessionId(req);
       const orgId = getRequestOrgId(req);
@@ -795,7 +948,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/investigations/:id/matches/:targetId/verify', (req: Request, res: Response) => {
+  app.post('/api/investigations/:id/matches/:targetId/verify', mutationLimiter, (req: Request, res: Response) => {
     try {
       const ownerId = getRequestSessionId(req);
       const orgId = getRequestOrgId(req);
@@ -832,7 +985,7 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/investigations/:id/status', (req: Request, res: Response) => {
+  app.patch('/api/investigations/:id/status', mutationLimiter, (req: Request, res: Response) => {
     try {
       const ownerId = getRequestSessionId(req);
       const orgId = getRequestOrgId(req);
@@ -858,10 +1011,11 @@ async function startServer() {
     }
   });
 
-  app.post('/api/investigations/:id/reanalyze', async (req: Request, res: Response) => {
+  app.post('/api/investigations/:id/reanalyze', analysisLimiter, async (req: Request, res: Response) => {
     try {
       const ownerId = getRequestSessionId(req);
-      const record = getInvestigationById(String(req.params.id), ownerId);
+      const orgId = getRequestOrgId(req);
+      const record = getInvestigationById(String(req.params.id), ownerId, orgId);
       if (!record) {
         res.status(404).json({ error: 'Investigation not found.' });
         return;
@@ -881,20 +1035,19 @@ async function startServer() {
         ...record,
         rootCauseReport: updatedReport,
       };
-      updateInvestigationReport(updated, ownerId);
-      res.json({ investigation: updated });
+      updateInvestigationReport(updated, ownerId, orgId);
+      res.json({ investigation: attachLiveIntelligence(updated, ownerId, orgId) });
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
     }
   });
 
-  app.delete('/api/investigations/:id', (req: Request, res: Response) => {
+  app.delete('/api/investigations/:id', mutationLimiter, (req: Request, res: Response) => {
     try {
-      const deleted = deleteInvestigation(
-        String(req.params.id),
-        getRequestSessionId(req)
-      );
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const deleted = deleteInvestigation(String(req.params.id), ownerId, orgId);
       if (!deleted) {
         res.status(404).json({ error: 'Investigation not found.' });
         return;
@@ -906,31 +1059,35 @@ async function startServer() {
     }
   });
 
-  app.post('/api/investigations/:id/chat', async (req: Request, res: Response) => {
+  app.post('/api/investigations/:id/chat', chatLimiter, async (req: Request, res: Response) => {
     try {
       const ownerId = getRequestSessionId(req);
-      const record = getInvestigationById(String(req.params.id), ownerId);
+      const orgId = getRequestOrgId(req);
+      const record = getInvestigationById(String(req.params.id), ownerId, orgId);
       if (!record) {
         res.status(404).json({ error: 'Investigation not found.' });
         return;
       }
 
-      const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
-      if (!question) {
+      const rawQuestion = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
+      if (!rawQuestion) {
         res.status(400).json({ error: 'Question cannot be empty.' });
         return;
       }
-      if (question.length > 2000) {
+      if (rawQuestion.length > 2000) {
         res.status(400).json({ error: 'Question exceeds 2000 character limit.' });
         return;
       }
+      // Redact any accidentally pasted secrets or PII before storing or forwarding to Gemini
+      const question = redactText(rawQuestion);
       const forceLocalMode = req.body?.mode === 'local';
 
       const relatedInvestigations = findSimilarInvestigations(
         ownerId,
         record.id,
         record.rootCauseReport.probableRootCause,
-        record.errorClusters.map((c) => c.template)
+        record.errorClusters.map((c) => c.template),
+        orgId
       );
 
       const userMsg: ChatMessage = {
@@ -969,8 +1126,8 @@ async function startServer() {
         createdAt: new Date().toISOString(),
       };
 
-      saveChatMessage(record.id, ownerId, userMsg);
-      saveChatMessage(record.id, ownerId, assistantMsg);
+      saveChatMessage(record.id, ownerId, userMsg, orgId);
+      saveChatMessage(record.id, ownerId, assistantMsg, orgId);
 
       res.json({
         messages: [...record.chatMessages, userMsg, assistantMsg],
@@ -982,12 +1139,11 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/investigations/:id/chat', (req: Request, res: Response) => {
+  app.delete('/api/investigations/:id/chat', mutationLimiter, (req: Request, res: Response) => {
     try {
-      const cleared = clearChatMessages(
-        String(req.params.id),
-        getRequestSessionId(req)
-      );
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const cleared = clearChatMessages(String(req.params.id), ownerId, orgId);
       if (!cleared) {
         res.status(404).json({ error: 'Investigation not found.' });
         return;
@@ -999,12 +1155,11 @@ async function startServer() {
     }
   });
 
-  app.get('/api/investigations/:id/timeline', (req: Request, res: Response) => {
+  app.get('/api/investigations/:id/timeline', exportLimiter, (req: Request, res: Response) => {
     try {
-      const record = getInvestigationById(
-        String(req.params.id),
-        getRequestSessionId(req)
-      );
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const record = getInvestigationById(String(req.params.id), ownerId, orgId);
       if (!record) {
         res.status(404).json({ error: 'Investigation not found.' });
         return;
@@ -1013,8 +1168,9 @@ async function startServer() {
         record.reconstructedTimeline ??
         reconstructIncidentTimeline(record.logEntries, record.anomalies);
       const rawFormat = String(req.query.format ?? 'json').toLowerCase();
-      const safeDownloadName = record.fileName.replace(/[^A-Za-z0-9_.-]/g, '_');
+      const safeDownloadName = sanitizeFileName(record.fileName).replace(/[^A-Za-z0-9_.-]/g, '_');
 
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       if (rawFormat === 'csv') {
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
         res.setHeader(
@@ -1070,12 +1226,11 @@ async function startServer() {
     }
   });
 
-  app.get('/api/investigations/:id/report.pdf', async (req: Request, res: Response) => {
+  app.get('/api/investigations/:id/report.pdf', exportLimiter, async (req: Request, res: Response) => {
     try {
-      const record = getInvestigationById(
-        String(req.params.id),
-        getRequestSessionId(req)
-      );
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const record = getInvestigationById(String(req.params.id), ownerId, orgId);
       if (!record) {
         res.status(404).json({ error: 'Investigation not found.' });
         return;
@@ -1087,7 +1242,8 @@ async function startServer() {
         );
       }
       const pdfBuffer = await buildInvestigationPdfBuffer(record);
-      const safeDownloadName = record.fileName.replace(/[^A-Za-z0-9_.-]/g, '_');
+      const safeDownloadName = sanitizeFileName(record.fileName).replace(/[^A-Za-z0-9_.-]/g, '_');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader(
         'Content-Disposition',
