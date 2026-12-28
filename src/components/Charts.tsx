@@ -4,18 +4,28 @@ import type {
   SeverityCounts,
   TimeSeriesBucket,
 } from '../types/logsense';
+import { SEVERITY_META } from './ui/DesignSystem';
 
 interface ErrorTrendChartProps {
   timeSeries: TimeSeriesBucket[];
   anomalies: AnomalySpike[];
+  onSelectBucket?: (bucket: TimeSeriesBucket) => void;
+  activeBucketLabel?: string | null;
+  compact?: boolean;
 }
 
-export function ErrorTrendChart({ timeSeries, anomalies }: ErrorTrendChartProps) {
+export function ErrorTrendChart({
+  timeSeries,
+  anomalies,
+  onSelectBucket,
+  activeBucketLabel = null,
+  compact = false,
+}: ErrorTrendChartProps) {
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
 
   if (timeSeries.length === 0) {
     return (
-      <div className="flex h-56 items-center justify-center rounded-lg border border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#0f1115] text-xs text-neutral-600 dark:text-neutral-400">
+      <div className="flex h-48 items-center justify-center rounded-md border border-[#e3e7ed] dark:border-[#1e2430] bg-[#f9fafb] dark:bg-[#0a0c10] text-xs text-neutral-500 dark:text-[#8693ab]">
         No time-series data available for this log file.
       </div>
     );
@@ -28,70 +38,77 @@ export function ErrorTrendChart({ timeSeries, anomalies }: ErrorTrendChartProps)
     )
   );
 
-  const anomalySet = new Set(
-    anomalies.filter((a) => a.isAnomaly).map((a) => a.bucketLabel)
+  const anomalyMap = new Map(
+    anomalies.filter((a) => a.isAnomaly).map((a) => [a.bucketLabel, a])
   );
 
   const hovered = hoveredIndex !== null ? timeSeries[hoveredIndex] : null;
-  const hoveredAnomaly =
-    hovered && anomalySet.has(hovered.bucketLabel)
-      ? anomalies.find((a) => a.bucketLabel === hovered.bucketLabel)
-      : null;
+  const hoveredAnomaly = hovered ? anomalyMap.get(hovered.bucketLabel) ?? null : null;
 
   return (
     <div className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-neutral-600 dark:text-neutral-400">
+      <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-neutral-600 dark:text-[#94a0b8]">
         <div className="flex flex-wrap items-center gap-4">
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-xs bg-red-500" />
-            Critical / Fatal
+            <span className="h-2.5 w-2.5 rounded-[2px] bg-red-500" />
+            Critical
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-xs bg-orange-500" />
+            <span className="h-2.5 w-2.5 rounded-[2px] bg-orange-500" />
             Error
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-xs bg-amber-500" />
+            <span className="h-2.5 w-2.5 rounded-[2px] bg-amber-500" />
             Warning
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-xs bg-neutral-400 dark:bg-neutral-600" />
+            <span className="h-2.5 w-2.5 rounded-[2px] bg-neutral-300 dark:bg-[#353f52]" />
             Info / Debug
           </span>
         </div>
-        <div className="font-mono tabular-nums text-neutral-700 dark:text-neutral-300">
+
+        <div className="font-mono text-[11px] tabular-nums text-neutral-600 dark:text-[#94a0b8]">
           {hovered ? (
             <span>
-              {hovered.bucketLabel} · Total {hovered.totalCount} · Crit{' '}
-              {hovered.criticalCount} · Err {hovered.errorCount} · Warn {hovered.warningCount}
-              {hoveredAnomaly ? ` · Anomaly z=${hoveredAnomaly.zScore}` : ''}
+              {hovered.bucketLabel} · {hovered.totalCount} total ·{' '}
+              <span className="text-red-600 dark:text-red-400">{hovered.criticalCount} crit</span> ·{' '}
+              <span className="text-orange-600 dark:text-orange-400">{hovered.errorCount} err</span> ·{' '}
+              <span className="text-amber-600 dark:text-amber-400">{hovered.warningCount} warn</span>
+              {hoveredAnomaly ? ` · Spike z=${hoveredAnomaly.zScore}` : ''}
             </span>
           ) : (
-            <span>Hover a time bucket to inspect breakdown</span>
+            <span>
+              {onSelectBucket ? 'Click a bar to focus window' : 'Hover a bucket for breakdown'}
+            </span>
           )}
         </div>
       </div>
 
-      <div className="relative rounded-lg border border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#0f1115] p-4">
-        <div className="pointer-events-none absolute inset-x-4 top-4 bottom-10 flex flex-col justify-between">
+      <div className="relative rounded-md border border-[#e3e7ed] dark:border-[#1e2430] bg-[#f9fafb] dark:bg-[#0a0c10] px-4 pt-5 pb-3">
+        {/* Horizontal reference lines */}
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-x-4 top-5 ${compact ? 'bottom-10' : 'bottom-11'} flex flex-col justify-between`}
+        >
           {[1, 0.5, 0].map((ratio) => (
             <div
               key={ratio}
-              className="flex items-center border-b border-dashed border-neutral-200 dark:border-[#222732] text-[10px] font-mono tabular-nums text-neutral-400 dark:text-neutral-500"
+              className="flex items-center border-b border-dashed border-[#e3e7ed] dark:border-[#1e2430] text-[10px] font-mono tabular-nums text-neutral-400 dark:text-[#5d687d]"
             >
-              <span className="pr-2">{Math.round(maxTotal * ratio)}</span>
+              <span className="pr-2 -translate-y-1.5">{Math.round(maxTotal * ratio)}</span>
             </div>
           ))}
         </div>
 
-        <div className="relative flex h-52 items-end gap-1.5 pl-6">
+        <div className={`relative flex ${compact ? 'h-40' : 'h-56'} items-end gap-1.5 pl-7`}>
           {timeSeries.map((bucket, idx) => {
             const critH = (bucket.criticalCount / maxTotal) * 100;
             const errH = (bucket.errorCount / maxTotal) * 100;
             const warnH = (bucket.warningCount / maxTotal) * 100;
             const infoH = (bucket.infoCount / maxTotal) * 100;
-            const isSpike = anomalySet.has(bucket.bucketLabel);
+            const isSpike = anomalyMap.has(bucket.bucketLabel);
             const isHovered = hoveredIndex === idx;
+            const isSelected = activeBucketLabel === bucket.bucketLabel;
 
             return (
               <button
@@ -100,53 +117,68 @@ export function ErrorTrendChart({ timeSeries, anomalies }: ErrorTrendChartProps)
                 onMouseEnter={() => setHoveredIndex(idx)}
                 onMouseLeave={() => setHoveredIndex(null)}
                 onFocus={() => setHoveredIndex(idx)}
-                aria-label={`${bucket.bucketLabel}: ${bucket.errorCount} errors, ${bucket.criticalCount} criticals`}
-                className={`group relative flex h-full flex-1 flex-col justify-end rounded-xs px-0.5 transition-colors ${
-                  isHovered ? 'bg-neutral-200/70 dark:bg-[#222732]' : ''
+                onBlur={() => setHoveredIndex(null)}
+                onClick={() => onSelectBucket?.(bucket)}
+                aria-pressed={onSelectBucket ? isSelected : undefined}
+                aria-label={`${bucket.bucketLabel}: ${bucket.totalCount} logs, ${bucket.criticalCount} critical, ${bucket.errorCount} error, ${bucket.warningCount} warning${isSpike ? ', anomaly spike' : ''}`}
+                className={`group relative flex h-full flex-1 flex-col justify-end rounded-xs px-0.5 transition-colors duration-150 ${
+                  isSelected
+                    ? 'bg-blue-500/18 ring-1 ring-blue-500'
+                    : isHovered
+                      ? 'bg-neutral-200/60 dark:bg-[#1c212c]'
+                      : ''
                 }`}
               >
                 {isHovered && (
-                  <div className="pointer-events-none absolute -top-2 left-1/2 z-20 -translate-x-1/2 -translate-y-full whitespace-nowrap rounded-md border border-neutral-200 dark:border-[#2e3442] bg-white dark:bg-[#161920] px-2.5 py-1.5 font-mono text-[11px] text-neutral-700 dark:text-neutral-200 shadow-lg">
+                  <div className="pointer-events-none absolute -top-2 left-1/2 z-20 -translate-x-1/2 -translate-y-full whitespace-nowrap rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#161a23] px-2.5 py-1.5 font-mono text-[11px] text-neutral-800 dark:text-[#e6eaf2] shadow-lg shadow-black/15 dark:shadow-black/50">
                     <div className="font-semibold text-neutral-900 dark:text-white">
                       {bucket.bucketLabel}
                     </div>
-                    <div className="text-neutral-500 dark:text-neutral-400">
-                      Crit {bucket.criticalCount} · Err {bucket.errorCount} · Warn{' '}
-                      {bucket.warningCount}
+                    <div className="mt-0.5 text-neutral-500 dark:text-[#94a0b8]">
+                      Crit {bucket.criticalCount} · Err {bucket.errorCount} · Warn {bucket.warningCount} · Info {bucket.infoCount}
                     </div>
                   </div>
                 )}
-                {isSpike && (
-                  <span className="mb-1 self-center font-mono text-[10px] font-semibold text-red-600 dark:text-red-400">
-                    SPIKE
-                  </span>
-                )}
-                <div
-                  className="flex w-full flex-col justify-end overflow-hidden rounded-t-xs"
-                  style={{ height: '100%' }}
-                >
-                  {critH > 0 && (
-                    <div className="w-full bg-red-500" style={{ height: `${Math.max(2, critH)}%` }} />
+
+                <div className="flex h-full w-full flex-col justify-end">
+                  {isSpike && (
+                    <span className="mb-1 self-center font-mono text-[9px] font-semibold tracking-wide text-red-600 dark:text-red-400">
+                      !
+                    </span>
                   )}
-                  {errH > 0 && (
-                    <div className="w-full bg-orange-500" style={{ height: `${Math.max(2, errH)}%` }} />
-                  )}
-                  {warnH > 0 && (
-                    <div className="w-full bg-amber-500/90" style={{ height: `${Math.max(2, warnH)}%` }} />
-                  )}
-                  {infoH > 0 && (
-                    <div
-                      className="w-full bg-neutral-300 dark:bg-neutral-700"
-                      style={{ height: `${Math.max(2, infoH)}%` }}
-                    />
-                  )}
+                  <div className="flex w-full flex-col justify-end overflow-hidden rounded-t-[2px] h-full">
+                    {critH > 0 && (
+                      <div
+                        className="w-full bg-red-500 transition-opacity group-hover:opacity-100 opacity-90"
+                        style={{ height: `${Math.max(3, critH)}%` }}
+                      />
+                    )}
+                    {errH > 0 && (
+                      <div
+                        className="w-full bg-orange-500 transition-opacity group-hover:opacity-100 opacity-90"
+                        style={{ height: `${Math.max(3, errH)}%` }}
+                      />
+                    )}
+                    {warnH > 0 && (
+                      <div
+                        className="w-full bg-amber-500 transition-opacity group-hover:opacity-100 opacity-85"
+                        style={{ height: `${Math.max(2, warnH)}%` }}
+                      />
+                    )}
+                    {infoH > 0 && (
+                      <div
+                        className="w-full bg-neutral-300 dark:bg-[#2d3647] transition-opacity group-hover:opacity-100 opacity-80"
+                        style={{ height: `${Math.max(2, infoH)}%` }}
+                      />
+                    )}
+                  </div>
                 </div>
               </button>
             );
           })}
         </div>
 
-        <div className="mt-2.5 flex items-center justify-between border-t border-neutral-200 dark:border-[#222732] pl-6 pt-2 font-mono text-[11px] tabular-nums text-neutral-500 dark:text-neutral-400">
+        <div className="mt-2.5 flex items-center justify-between border-t border-[#e3e7ed] dark:border-[#1e2430] pl-7 pt-2 font-mono text-[10px] tabular-nums text-neutral-500 dark:text-[#7a869e]">
           <span>{timeSeries[0]?.bucketLabel}</span>
           {timeSeries.length > 2 && (
             <span>{timeSeries[Math.floor(timeSeries.length / 2)]?.bucketLabel}</span>
@@ -161,69 +193,20 @@ export function ErrorTrendChart({ timeSeries, anomalies }: ErrorTrendChartProps)
 interface SeverityDistributionProps {
   counts: SeverityCounts;
   total: number;
+  onSelectLevel?: (level: 'FATAL' | 'CRITICAL' | 'ERROR' | 'WARNING' | 'INFO' | 'DEBUG') => void;
 }
 
-export function SeverityDistributionChart({ counts, total }: SeverityDistributionProps) {
-  const rows: Array<{
-    label: string;
-    count: number;
-    color: string;
-    barClass: string;
-    textClass: string;
-  }> = [
-    {
-      label: 'FATAL',
-      count: counts.FATAL,
-      color: '#e11d48',
-      barClass: 'bg-rose-500',
-      textClass: 'text-rose-600 dark:text-rose-400',
-    },
-    {
-      label: 'CRITICAL',
-      count: counts.CRITICAL,
-      color: '#ef4444',
-      barClass: 'bg-red-500',
-      textClass: 'text-red-600 dark:text-red-400',
-    },
-    {
-      label: 'ERROR',
-      count: counts.ERROR,
-      color: '#f97316',
-      barClass: 'bg-orange-500',
-      textClass: 'text-orange-600 dark:text-orange-400',
-    },
-    {
-      label: 'WARNING',
-      count: counts.WARNING,
-      color: '#f59e0b',
-      barClass: 'bg-amber-500',
-      textClass: 'text-amber-600 dark:text-amber-400',
-    },
-    {
-      label: 'INFO',
-      count: counts.INFO,
-      color: '#10b981',
-      barClass: 'bg-emerald-500',
-      textClass: 'text-emerald-600 dark:text-emerald-400',
-    },
-    {
-      label: 'DEBUG',
-      count: counts.DEBUG,
-      color: '#38bdf8',
-      barClass: 'bg-sky-500',
-      textClass: 'text-sky-600 dark:text-sky-400',
-    },
-  ];
-
-  if (counts.UNKNOWN > 0) {
-    rows.push({
-      label: 'UNKNOWN',
-      count: counts.UNKNOWN,
-      color: '#737373',
-      barClass: 'bg-neutral-500',
-      textClass: 'text-neutral-600 dark:text-neutral-400',
-    });
-  }
+export function SeverityDistributionChart({
+  counts,
+  total,
+  onSelectLevel,
+}: SeverityDistributionProps) {
+  const levels = ['FATAL', 'CRITICAL', 'ERROR', 'WARNING', 'INFO', 'DEBUG'] as const;
+  const rows = levels.map((lvl) => ({
+    level: lvl,
+    count: counts[lvl],
+    ...SEVERITY_META[lvl],
+  }));
 
   const radius = 34;
   const circumference = 2 * Math.PI * radius;
@@ -238,62 +221,85 @@ export function SeverityDistributionChart({ counts, total }: SeverityDistributio
     });
 
   const problemTotal = counts.FATAL + counts.CRITICAL + counts.ERROR;
-  const problemPct = total > 0 ? Math.round((problemTotal / total) * 100) : 0;
+  const problemPct = total > 0 ? ((problemTotal / total) * 100).toFixed(1) : '0.0';
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center gap-4 border-b border-neutral-200 dark:border-[#222732] pb-4">
-        <svg viewBox="0 0 90 90" className="h-20 w-20 shrink-0 -rotate-90">
+      <div className="flex items-center gap-4 border-b border-[#e3e7ed] dark:border-[#1e2430] pb-4">
+        <svg viewBox="0 0 90 90" className="h-20 w-20 shrink-0 -rotate-90" aria-hidden="true">
           <circle
             cx="45"
             cy="45"
             r={radius}
             fill="none"
-            className="stroke-neutral-200 dark:stroke-[#222732]"
+            className="stroke-[#e3e7ed] dark:stroke-[#1c212c]"
             strokeWidth="10"
           />
           {segments.map((seg) => (
             <circle
-              key={seg.label}
+              key={seg.level}
               cx="45"
               cy="45"
               r={radius}
               fill="none"
-              stroke={seg.color}
+              stroke={seg.hex}
               strokeWidth="10"
               strokeDasharray={`${seg.length} ${circumference}`}
               strokeDashoffset={-seg.offset}
             />
           ))}
         </svg>
-        <div className="space-y-0.5">
+        <div className="min-w-0 space-y-0.5">
           <p className="font-mono text-lg font-semibold tabular-nums text-neutral-900 dark:text-white">
-            {problemPct}% failure density
+            {problemPct}% error rate
           </p>
-          <p className="text-xs text-neutral-600 dark:text-neutral-400 font-mono tabular-nums">
-            {problemTotal.toLocaleString()} error/critical · {counts.WARNING.toLocaleString()}{' '}
-            warnings
+          <p className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#8693ab]">
+            {problemTotal.toLocaleString()} err/crit · {counts.WARNING.toLocaleString()} warn
           </p>
+          {counts.UNKNOWN > 0 && (
+            <p className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#7a869e]">
+              {counts.UNKNOWN.toLocaleString()} unclassified lines
+            </p>
+          )}
         </div>
       </div>
 
-      <div className="space-y-2.5">
+      <div className="space-y-1.5">
         {rows.map((row) => {
           const pct = total > 0 ? (row.count / total) * 100 : 0;
-          return (
-            <div key={row.label} className="space-y-1">
+          const content = (
+            <>
               <div className="flex items-center justify-between text-xs">
-                <span className={`font-mono font-medium ${row.textClass}`}>{row.label}</span>
-                <span className="font-mono tabular-nums text-neutral-700 dark:text-neutral-300">
-                  {row.count.toLocaleString()} ({pct.toFixed(1)}%)
+                <span className={`font-mono font-medium ${row.textClass}`}>{row.shortLabel}</span>
+                <span className="font-mono text-[11px] tabular-nums text-neutral-600 dark:text-[#94a0b8]">
+                  {row.count.toLocaleString()} · {pct.toFixed(1)}%
                 </span>
               </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-neutral-200 dark:bg-[#222732]">
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#e3e7ed] dark:bg-[#1c212c]">
                 <div
-                  className={`h-full rounded-full ${row.barClass}`}
+                  className={`h-full rounded-full ${row.barClass} transition-all duration-200`}
                   style={{ width: `${row.count > 0 ? Math.max(2, pct) : 0}%` }}
                 />
               </div>
+            </>
+          );
+
+          if (onSelectLevel) {
+            return (
+              <button
+                key={row.level}
+                type="button"
+                onClick={() => onSelectLevel(row.level)}
+                className="block w-full rounded-md px-2 py-1.5 text-left space-y-1 transition-colors hover:bg-[#f5f6f8] dark:hover:bg-[#161a23]"
+              >
+                {content}
+              </button>
+            );
+          }
+
+          return (
+            <div key={row.level} className="space-y-1 px-1 py-1">
+              {content}
             </div>
           );
         })}

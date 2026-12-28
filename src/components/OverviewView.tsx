@@ -1,12 +1,14 @@
-import { ArrowUpRight, CheckCircle2, FileText, ShieldAlert, ShieldCheck, Upload } from 'lucide-react';
+import { ArrowRight, ArrowUpRight, CheckCircle2, FileText, ShieldAlert, ShieldCheck, Upload } from 'lucide-react';
 import type {
   InvestigationListItem,
   InvestigationRecord,
+  InvestigationStatus,
   LogLevel,
   SampleLogMeta,
 } from '../types/logsense';
 import { ErrorTrendChart, SeverityDistributionChart } from './Charts';
 import { DashboardSkeleton } from './Skeletons';
+import { MetricCard, PageHeader, SectionCard, STATUS_META, StatusToggle } from './ui/DesignSystem';
 
 interface OverviewViewProps {
   investigation: InvestigationRecord | null;
@@ -15,8 +17,9 @@ interface OverviewViewProps {
   loading: boolean;
   bootstrapping: boolean;
   onNavigate: (tab: string) => void;
-  onOpenExplorerWithLevel: (level: 'ALL' | LogLevel) => void;
+  onOpenExplorerWithLevel: (level: 'ALL' | LogLevel, service?: string) => void;
   onOpenInvestigation: (id: string) => void;
+  onUpdateStatus: (status: InvestigationStatus) => void;
   onRunSample: (sampleId: string) => void;
   onInspectLine: (lineNumber: number) => void;
 }
@@ -30,6 +33,7 @@ export function OverviewView({
   onNavigate,
   onOpenExplorerWithLevel,
   onOpenInvestigation,
+  onUpdateStatus,
   onRunSample,
   onInspectLine,
 }: OverviewViewProps) {
@@ -37,447 +41,419 @@ export function OverviewView({
     return <DashboardSkeleton />;
   }
 
-  const totalInvestigations = history.length;
-  const activeIncidents = history.filter((h) => h.status !== 'resolved').length;
-  const cumulativeLogsAnalyzed = history.reduce((sum, h) => sum + h.totalEntries, 0);
+  const totalLogsWorkspace = history.reduce((sum, h) => sum + h.totalEntries, 0);
+  const totalCriticalWorkspace = history.reduce((sum, h) => sum + h.criticalCount, 0);
+  const activeIncidentsCount = history.filter((h) => h.status !== 'resolved').length;
 
   if (!investigation) {
     return (
-      <div className="space-y-8">
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-8 space-y-6 shadow-xs dark:shadow-none">
-          <div className="max-w-3xl space-y-3">
-            <p className="text-xs font-medium text-blue-600 dark:text-blue-400">
-              Observability Onboarding
-            </p>
-            <h2 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-white">
-              Understand why production failures happen, not just when
-            </h2>
-            <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-              Upload any <span className="font-mono text-slate-900 dark:text-slate-100">.log</span>,{' '}
-              <span className="font-mono text-slate-900 dark:text-slate-100">.txt</span>, or{' '}
-              <span className="font-mono text-slate-900 dark:text-slate-100">.csv</span> file to
-              extract severity levels, cluster recurring errors, correlate pre-failure signals,
-              and generate an interactive Incident Causality Map.
-            </p>
-          </div>
+      <div className="space-y-6">
+        <PageHeader
+          title="Overview"
+          description="Monitor application logs, surface failure spikes, and investigate root causes across services."
+        />
 
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-3 border-t border-slate-200 dark:border-slate-800/80 pt-5">
-            <div className="space-y-1">
-              <p className="text-xs font-semibold text-slate-900 dark:text-white">
-                01. Ingest &amp; Scrub
-              </p>
-              <p className="text-xs text-slate-600 dark:text-slate-400">
-                Drop logs or run a realistic sample scenario with automatic credential redaction.
-              </p>
-            </div>
-            <div className="space-y-1">
-              <p className="text-xs font-semibold text-slate-900 dark:text-white">
-                02. Correlate &amp; Map
-              </p>
-              <p className="text-xs text-slate-600 dark:text-slate-400">
-                Inspect TF-IDF error clusters, spike anomalies, causality graphs, and AI root cause analysis.
-              </p>
-            </div>
-            <div className="space-y-1">
-              <p className="text-xs font-semibold text-slate-900 dark:text-white">
-                03. Interrogate &amp; Export
-              </p>
-              <p className="text-xs text-slate-600 dark:text-slate-400">
-                Ask grounded follow-up questions with line citations and download PDF incident reports.
-              </p>
-            </div>
+        <section className="rounded-lg border border-[#e3e7ed] dark:border-[#232936] bg-white dark:bg-[#10131a] p-6 sm:p-8 space-y-6">
+          <div className="max-w-2xl space-y-2.5">
+            <h2 className="font-display text-2xl font-semibold tracking-tight text-neutral-900 dark:text-white">
+              Don&apos;t just detect errors. Understand why they happen.
+            </h2>
+            <p className="text-sm leading-relaxed text-neutral-600 dark:text-[#94a0b8]">
+              Upload a <span className="font-mono text-neutral-900 dark:text-white">.log</span>,{' '}
+              <span className="font-mono text-neutral-900 dark:text-white">.txt</span>, or{' '}
+              <span className="font-mono text-neutral-900 dark:text-white">.csv</span> file to
+              populate error trends, service health, incident timelines, and AI-assisted root cause analysis.
+            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
             <button
               type="button"
               onClick={() => onNavigate('upload')}
-              className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
             >
               <Upload className="h-4 w-4" />
-              New Investigation
+              Upload log file
             </button>
             {history.length > 0 && (
               <button
                 type="button"
                 onClick={() => onNavigate('history')}
-                className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#151e30] px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:border-slate-400 whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] px-4 py-2 text-sm font-medium text-neutral-800 dark:text-neutral-200 transition-colors hover:border-blue-500 whitespace-nowrap shrink-0"
               >
-                Reopen Saved Investigation ({history.length})
+                Open saved ({history.length})
               </button>
             )}
           </div>
-        </div>
 
-        <div className="space-y-4">
+          <div className="grid grid-cols-1 gap-4 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-5 md:grid-cols-3 text-xs">
+            <div className="space-y-1">
+              <p className="font-semibold text-neutral-900 dark:text-white">
+                01. Ingest &amp; scrub
+              </p>
+              <p className="leading-relaxed text-neutral-600 dark:text-[#8693ab]">
+                Automatic validation and credential redaction across JSON-lines, syslog, CSV, and stack traces.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <p className="font-semibold text-neutral-900 dark:text-white">
+                02. Correlate &amp; rank
+              </p>
+              <p className="leading-relaxed text-neutral-600 dark:text-[#8693ab]">
+                TF-IDF error clustering, Z-score anomaly spikes, service health scoring, and causal sequencing.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <p className="font-semibold text-neutral-900 dark:text-white">
+                03. Investigate &amp; export
+              </p>
+              <p className="leading-relaxed text-neutral-600 dark:text-[#8693ab]">
+                Interactive timeline with surrounding log context, cited AI Q&amp;A, and downloadable PDF reports.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <section className="space-y-3">
           <div>
-            <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-              Quick-Start Incident Scenarios
-            </h3>
-            <p className="text-xs text-slate-600 dark:text-slate-400">
-              Launch a realistic failure dataset through the full parsing, pattern detection, and root cause pipeline.
+            <h2 className="font-display text-sm font-semibold text-neutral-900 dark:text-white">
+              Sample incident datasets
+            </h2>
+            <p className="mt-0.5 text-xs text-neutral-500 dark:text-[#8693ab]">
+              Analyze a realistic production log file immediately to explore every dashboard view.
             </p>
           </div>
-
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
             {samples.map((sample) => (
-              <div
+              <button
                 key={sample.id}
-                className="flex flex-col justify-between rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-5 transition-colors hover:border-slate-300 dark:hover:border-slate-700 shadow-xs dark:shadow-none"
+                type="button"
+                disabled={loading}
+                onClick={() => onRunSample(sample.id)}
+                className="group flex flex-col justify-between rounded-lg border border-[#e3e7ed] dark:border-[#232936] bg-white dark:bg-[#10131a] p-4 text-left transition-colors duration-150 hover:border-blue-500 hover:bg-[#fafbfc] dark:hover:bg-[#141821] disabled:opacity-50"
               >
-                <div className="space-y-2">
-                  <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-2 text-xs text-neutral-500 dark:text-[#8693ab]">
                     <span className="font-medium text-blue-600 dark:text-blue-400">
                       {sample.category}
                     </span>
                     <span aria-hidden="true">·</span>
                     <span className="font-mono tabular-nums">{sample.lineCount} lines</span>
                   </div>
-                  <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  <h3 className="font-display text-sm font-semibold text-neutral-900 dark:text-white">
                     {sample.title}
-                  </h4>
-                  <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                  </h3>
+                  <p className="text-xs leading-relaxed text-neutral-600 dark:text-[#94a0b8]">
                     {sample.description}
                   </p>
                 </div>
-                <div className="mt-4 flex items-center justify-between border-t border-slate-200 dark:border-slate-800/80 pt-3">
-                  <span className="truncate font-mono text-[11px] text-slate-500 max-w-[160px]">
+                <div className="mt-3.5 flex items-center justify-between border-t border-[#e3e7ed] dark:border-[#1e2430] pt-2.5 text-xs">
+                  <span className="truncate font-mono text-[11px] text-neutral-500 max-w-[180px]">
                     {sample.fileName}
                   </span>
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={() => onRunSample(sample.id)}
-                    className="inline-flex items-center gap-1 rounded-md bg-slate-900 dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-blue-600 disabled:opacity-50 whitespace-nowrap shrink-0"
-                  >
+                  <span className="inline-flex items-center gap-1 font-medium text-blue-600 dark:text-blue-400 transition-transform duration-150 group-hover:translate-x-0.5 whitespace-nowrap shrink-0">
                     Analyze
                     <ArrowUpRight className="h-3.5 w-3.5" />
-                  </button>
+                  </span>
                 </div>
-              </div>
+              </button>
             ))}
           </div>
-        </div>
+        </section>
       </div>
     );
   }
 
-  const { summary, timeSeries, anomalies, errorClusters, rootCauseReport, redaction, logEntries } =
+  const { summary, timeSeries, anomalies, errorClusters, rootCauseReport, redaction } =
     investigation;
-  const criticalTotal = summary.severityCounts.CRITICAL + summary.severityCounts.FATAL;
+  const activeCriticalCount = summary.severityCounts.CRITICAL + summary.severityCounts.FATAL;
   const spikeCount = anomalies.filter((a) => a.isAnomaly).length;
 
-  const healthState =
-    criticalTotal > 0
-      ? {
-          label: 'Degraded — Critical Failures Detected',
-          tone: 'text-red-600 dark:text-red-400',
-          icon: ShieldAlert,
-        }
+  const healthHeadline =
+    activeCriticalCount > 0
+      ? { label: 'Critical failures detected', color: 'text-red-600 dark:text-red-400', Icon: ShieldAlert }
       : summary.severityCounts.ERROR > 0
-        ? {
-            label: 'Warning — Active Application Errors',
-            tone: 'text-amber-600 dark:text-amber-400',
-            icon: ShieldAlert,
-          }
-        : {
-            label: 'Healthy — No Errors Detected',
-            tone: 'text-emerald-600 dark:text-emerald-400',
-            icon: CheckCircle2,
-          };
+        ? { label: 'Active application errors', color: 'text-orange-600 dark:text-orange-400', Icon: ShieldAlert }
+        : { label: 'Systems nominal', color: 'text-emerald-600 dark:text-emerald-400', Icon: CheckCircle2 };
+  const HealthIcon = healthHeadline.Icon;
 
-  const HealthIcon = healthState.icon;
-
-  const recentDetectedErrors = logEntries
-    .filter(
-      (e) =>
-        e.level === 'FATAL' ||
-        e.level === 'CRITICAL' ||
-        e.level === 'ERROR' ||
-        e.level === 'WARNING'
-    )
-    .slice(0, 6);
+  const topServices = summary.services.slice(0, 6);
 
   return (
-    <div className="space-y-6">
-      {/* Application Health Overview */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-5 shadow-xs dark:shadow-none">
+    <div className="space-y-5">
+      <PageHeader
+        title="Overview"
+        description={`Real-time summary of ${investigation.fileName} and ${history.length} saved investigation${history.length === 1 ? '' : 's'}.`}
+        actions={
+          <StatusToggle value={investigation.status} onChange={onUpdateStatus} />
+        }
+      />
+
+      {/* Primary KPI Strip */}
+      <section aria-label="Key metrics" className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+        <MetricCard
+          label="Total logs analysed"
+          value={totalLogsWorkspace.toLocaleString()}
+          meta={`${summary.totalEntries.toLocaleString()} in active file →`}
+          onClick={() => onOpenExplorerWithLevel('ALL')}
+        />
+        <MetricCard
+          label="Critical errors"
+          value={activeCriticalCount.toLocaleString()}
+          meta={`${totalCriticalWorkspace.toLocaleString()} across history →`}
+          toneClass={
+            activeCriticalCount > 0
+              ? 'text-red-600 dark:text-red-400'
+              : 'text-neutral-900 dark:text-white'
+          }
+          hoverBorderClass="hover:border-red-500/70"
+          onClick={() => onOpenExplorerWithLevel('CRITICAL')}
+        />
+        <MetricCard
+          label="Active incidents"
+          value={activeIncidentsCount.toLocaleString()}
+          meta={`${history.length} total saved →`}
+          toneClass={
+            activeIncidentsCount > 0
+              ? 'text-amber-600 dark:text-amber-400'
+              : 'text-emerald-600 dark:text-emerald-400'
+          }
+          hoverBorderClass="hover:border-amber-500/70"
+          onClick={() => onNavigate('incidents')}
+        />
+        <MetricCard
+          label="Error rate"
+          value={`${summary.errorRatePercent}%`}
+          meta={`${spikeCount} anomaly spike${spikeCount === 1 ? '' : 's'} · ${errorClusters.length} pattern${errorClusters.length === 1 ? '' : 's'}`}
+          toneClass={
+            summary.errorRatePercent > 0
+              ? 'text-orange-600 dark:text-orange-400'
+              : 'text-emerald-600 dark:text-emerald-400'
+          }
+          hoverBorderClass="hover:border-orange-500/70"
+          onClick={() => onOpenExplorerWithLevel('ERROR')}
+        />
+      </section>
+
+      {/* Active Incident Spotlight */}
+      <section className="rounded-lg border border-[#e3e7ed] dark:border-[#232936] bg-white dark:bg-[#10131a] px-5 py-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="space-y-1.5 max-w-3xl">
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className={`inline-flex items-center gap-1.5 font-semibold ${healthState.tone}`}>
+          <div className="min-w-0 max-w-3xl space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-500 dark:text-[#8693ab]">
+              <span className={`inline-flex items-center gap-1.5 font-medium ${healthHeadline.color}`}>
                 <HealthIcon className="h-3.5 w-3.5" />
-                {healthState.label}
+                {healthHeadline.label}
               </span>
-              <span className="text-slate-400 dark:text-slate-600" aria-hidden="true">
-                ·
-              </span>
-              <span className="text-slate-600 dark:text-slate-400">
-                Status:{' '}
-                <span className="font-medium text-slate-900 dark:text-slate-200 capitalize">
-                  {investigation.status}
-                </span>
-              </span>
-              <span className="text-slate-400 dark:text-slate-600" aria-hidden="true">
-                ·
-              </span>
-              <span className="font-mono tabular-nums text-slate-600 dark:text-slate-400">
+              <span aria-hidden="true">·</span>
+              <span className="font-mono tabular-nums">{summary.timeRange.durationLabel}</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono tabular-nums">
                 Confidence {rootCauseReport.confidence.score}% ({rootCauseReport.confidence.level})
               </span>
               {redaction.redactionCount > 0 && (
                 <>
-                  <span className="text-slate-400 dark:text-slate-600" aria-hidden="true">
-                    ·
-                  </span>
+                  <span aria-hidden="true">·</span>
                   <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
                     <ShieldCheck className="h-3.5 w-3.5" />
-                    {redaction.redactionCount} secret(s) redacted
+                    {redaction.redactionCount} redacted
                   </span>
                 </>
               )}
             </div>
-            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+            <h2 className="font-display text-base font-semibold text-neutral-900 dark:text-white">
               {rootCauseReport.probableRootCause}
             </h2>
-            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+            <p className="text-xs leading-relaxed text-neutral-600 dark:text-[#94a0b8]">
               {rootCauseReport.executiveSummary}
             </p>
           </div>
+
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {summary.firstFailure && (
+              <button
+                type="button"
+                onClick={() => onInspectLine(summary.firstFailure!.lineNumber)}
+                className="rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] px-3 py-1.5 font-mono text-xs text-neutral-800 dark:text-neutral-200 transition-colors hover:border-blue-500 whitespace-nowrap shrink-0"
+              >
+                First failure L{summary.firstFailure.lineNumber}
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => onNavigate('root-cause')}
-              className="rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
+              onClick={() => onNavigate('ai-investigation')}
+              className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
             >
-              Open Investigation Workspace
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('upload')}
-              className="rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#151e30] px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors hover:border-slate-400 whitespace-nowrap shrink-0"
-            >
-              New Investigation
+              Open AI investigation
+              <ArrowRight className="h-3.5 w-3.5" />
             </button>
           </div>
         </div>
-      </div>
+      </section>
 
-      {/* Clickable KPI Strip */}
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
-        <button
-          type="button"
-          onClick={() => onOpenExplorerWithLevel('ALL')}
-          className="text-left rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-4 transition-colors hover:border-blue-500 shadow-xs dark:shadow-none"
+      {/* Error Trends & Severity Distribution */}
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-3 items-stretch">
+        <SectionCard
+          title="Error trends"
+          subtitle={`Time-bucketed log activity across ${summary.totalEntries.toLocaleString()} entries with anomaly spikes marked (!)`}
+          className="xl:col-span-2"
+          action={
+            <button
+              type="button"
+              onClick={() => onNavigate('incidents')}
+              className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
+            >
+              Open timeline →
+            </button>
+          }
         >
-          <p className="text-xs text-slate-600 dark:text-slate-400">Total Logs Analyzed</p>
-          <p className="mt-1.5 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
-            {summary.totalEntries.toLocaleString()}
-          </p>
-          <p className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums">
-            {cumulativeLogsAnalyzed.toLocaleString()} across workspace
-          </p>
-        </button>
+          <ErrorTrendChart
+            timeSeries={timeSeries}
+            anomalies={anomalies}
+            onSelectBucket={() => onNavigate('incidents')}
+          />
+        </SectionCard>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('history')}
-          className="text-left rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-4 transition-colors hover:border-blue-500 shadow-xs dark:shadow-none"
+        <SectionCard
+          title="Severity distribution"
+          subtitle="Click a severity row to filter logs"
         >
-          <p className="text-xs text-slate-600 dark:text-slate-400">Investigations</p>
-          <p className="mt-1.5 font-mono text-2xl font-semibold tabular-nums text-blue-600 dark:text-blue-400">
-            {totalInvestigations.toLocaleString()}
-          </p>
-          <p className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums">
-            {activeIncidents} active incident(s)
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onOpenExplorerWithLevel('ERROR')}
-          className="text-left rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-4 transition-colors hover:border-orange-500 shadow-xs dark:shadow-none"
-        >
-          <p className="text-xs text-slate-600 dark:text-slate-400">Error Count</p>
-          <p className="mt-1.5 font-mono text-2xl font-semibold tabular-nums text-orange-600 dark:text-orange-400">
-            {summary.severityCounts.ERROR.toLocaleString()}
-          </p>
-          <p className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums">
-            {summary.errorRatePercent}% failure rate · Filter
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onOpenExplorerWithLevel('WARNING')}
-          className="text-left rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-4 transition-colors hover:border-amber-500 shadow-xs dark:shadow-none"
-        >
-          <p className="text-xs text-slate-600 dark:text-slate-400">Warning Count</p>
-          <p className="mt-1.5 font-mono text-2xl font-semibold tabular-nums text-amber-600 dark:text-amber-400">
-            {summary.severityCounts.WARNING.toLocaleString()}
-          </p>
-          <p className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums">
-            {errorClusters.length} pattern(s) · Filter
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onOpenExplorerWithLevel('CRITICAL')}
-          className="col-span-2 lg:col-span-1 text-left rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-4 transition-colors hover:border-red-500 shadow-xs dark:shadow-none"
-        >
-          <p className="text-xs text-slate-600 dark:text-slate-400">Critical Errors</p>
-          <p className="mt-1.5 font-mono text-2xl font-semibold tabular-nums text-red-600 dark:text-red-400">
-            {criticalTotal.toLocaleString()}
-          </p>
-          <p className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums">
-            {spikeCount} spike(s) · Filter
-          </p>
-        </button>
-      </div>
-
-      {/* Charts Row */}
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
-        <div className="xl:col-span-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-5 space-y-4 shadow-xs dark:shadow-none">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-              Error Frequency Over Time
-            </h3>
-            <p className="text-xs text-slate-600 dark:text-slate-400">
-              Time-bucketed log volume with Z-score anomaly spikes highlighted
-            </p>
-          </div>
-          <ErrorTrendChart timeSeries={timeSeries} anomalies={anomalies} />
-        </div>
-
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-5 space-y-4 shadow-xs dark:shadow-none">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-              Severity Distribution
-            </h3>
-            <p className="text-xs text-slate-600 dark:text-slate-400">
-              Normalized level totals across {summary.totalEntries.toLocaleString()} entries
-            </p>
-          </div>
           <SeverityDistributionChart
             counts={summary.severityCounts}
             total={summary.totalEntries}
+            onSelectLevel={(level) => onOpenExplorerWithLevel(level)}
           />
-        </div>
+        </SectionCard>
       </div>
 
-      {/* Recent Detected Errors & Recent Investigations */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-5 space-y-4 shadow-xs dark:shadow-none">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-              Recently Detected Errors
-            </h3>
+      {/* Service Health Overview & Recent Investigations */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-stretch">
+        <SectionCard
+          title="Service health overview"
+          subtitle={`Error ratio across ${summary.services.length} service${summary.services.length === 1 ? '' : 's'} in active log`}
+          noPadding
+          action={
             <button
               type="button"
-              onClick={() => onOpenExplorerWithLevel('ALL')}
-              className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+              onClick={() => onNavigate('services')}
+              className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
             >
-              Open Log Explorer
+              All services →
             </button>
-          </div>
-          {recentDetectedErrors.length === 0 ? (
-            <p className="text-xs text-slate-600 dark:text-slate-400">
-              No warnings, errors, or critical events in this log file.
+          }
+        >
+          {topServices.length === 0 ? (
+            <p className="p-5 text-xs text-neutral-500 dark:text-[#8693ab]">
+              No services identified in this investigation.
             </p>
           ) : (
-            <div className="divide-y divide-slate-200 dark:divide-slate-800/70">
-              {recentDetectedErrors.map((errEntry) => (
-                <div
-                  key={errEntry.lineNumber}
-                  className="flex items-start justify-between gap-3 py-2.5"
-                >
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="flex items-center gap-2 font-mono text-[11px]">
-                      <span
-                        className={`font-semibold ${
-                          errEntry.level === 'CRITICAL' || errEntry.level === 'FATAL'
-                            ? 'text-red-600 dark:text-red-400'
-                            : errEntry.level === 'ERROR'
-                              ? 'text-orange-600 dark:text-orange-400'
-                              : 'text-amber-600 dark:text-amber-400'
-                        }`}
-                      >
-                        {errEntry.level}
-                      </span>
-                      <span className="text-slate-400 dark:text-slate-600">·</span>
-                      <span className="text-slate-600 dark:text-slate-400">
-                        {errEntry.service}
-                      </span>
-                      <span className="text-slate-400 dark:text-slate-600">·</span>
-                      <span className="text-slate-500 tabular-nums">L{errEntry.lineNumber}</span>
-                    </div>
-                    <p className="truncate font-mono text-xs text-slate-800 dark:text-slate-200">
-                      {errEntry.message}
-                    </p>
-                  </div>
+            <div className="divide-y divide-[#e3e7ed] dark:divide-[#1e2430]">
+              {topServices.map((svc) => {
+                const errRatio = svc.count > 0 ? (svc.errorCount / svc.count) * 100 : 0;
+                const status =
+                  errRatio >= 40
+                    ? { label: 'Critical', textClass: 'text-red-600 dark:text-red-400', barClass: 'bg-red-500' }
+                    : svc.errorCount > 0
+                      ? { label: 'Degraded', textClass: 'text-amber-600 dark:text-amber-400', barClass: 'bg-amber-500' }
+                      : { label: 'Healthy', textClass: 'text-emerald-600 dark:text-emerald-400', barClass: 'bg-emerald-500' };
+
+                return (
                   <button
+                    key={svc.name}
                     type="button"
-                    onClick={() => onInspectLine(errEntry.lineNumber)}
-                    className="rounded-md border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-mono text-[11px] text-slate-700 dark:text-slate-300 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-300 whitespace-nowrap shrink-0"
+                    onClick={() => onOpenExplorerWithLevel('ALL', svc.name)}
+                    className="flex w-full items-center justify-between gap-4 px-5 py-3 text-left transition-colors hover:bg-[#f9fafb] dark:hover:bg-[#161a23]"
                   >
-                    Inspect
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="truncate font-mono font-medium text-neutral-900 dark:text-white">
+                          {svc.name}
+                        </span>
+                        <span className={`font-medium shrink-0 ${status.textClass}`}>
+                          {status.label}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#e3e7ed] dark:bg-[#1c212c]">
+                        <div
+                          className={`h-full rounded-full ${status.barClass}`}
+                          style={{ width: `${svc.errorCount > 0 ? Math.max(4, errRatio) : 100}%`, opacity: svc.errorCount > 0 ? 1 : 0.45 }}
+                        />
+                      </div>
+                    </div>
+                    <div className="w-24 text-right font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#8693ab] shrink-0">
+                      <div className="text-neutral-800 dark:text-neutral-200">
+                        {svc.errorCount} err
+                      </div>
+                      <div>{svc.count} logs</div>
+                    </div>
                   </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
-        </div>
+        </SectionCard>
 
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-5 space-y-4 shadow-xs dark:shadow-none">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-              Recent Investigations
-            </h3>
+        <SectionCard
+          title="Recent investigations"
+          subtitle="Latest analyzed files persisted in SQLite"
+          noPadding
+          action={
             <button
               type="button"
               onClick={() => onNavigate('history')}
-              className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+              className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
             >
-              View All ({history.length})
+              View history ({history.length}) →
             </button>
-          </div>
+          }
+        >
           {history.length === 0 ? (
-            <p className="text-xs text-slate-600 dark:text-slate-400">
-              No previous investigations saved yet.
+            <p className="p-5 text-xs text-neutral-500 dark:text-[#8693ab]">
+              No saved investigations yet.
             </p>
           ) : (
-            <div className="grid grid-cols-1 gap-2.5">
-              {history.slice(0, 4).map((item) => (
-                <div
-                  key={item.id}
-                  className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 dark:border-slate-800/90 bg-slate-50 dark:bg-[#0b111d] px-3.5 py-2.5 transition-colors hover:border-slate-300 dark:hover:border-slate-700"
-                >
-                  <div className="min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => onOpenInvestigation(item.id)}
-                      className="flex items-center gap-2 text-left text-xs font-medium text-slate-900 dark:text-slate-100 hover:text-blue-600 dark:hover:text-blue-400 truncate max-w-[280px]"
-                    >
-                      <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                      <span className="truncate">{item.fileName}</span>
-                    </button>
-                    <p className="mt-0.5 text-[11px] text-slate-500 font-mono tabular-nums">
-                      {item.totalEntries} entries · {item.errorCount} err · {item.criticalCount}{' '}
-                      crit · <span className="capitalize">{item.status}</span>
-                    </p>
-                  </div>
+            <div className="divide-y divide-[#e3e7ed] dark:divide-[#1e2430]">
+              {history.slice(0, 6).map((item) => {
+                const isCurrent = item.id === investigation.id;
+                const statusMeta = STATUS_META[item.status] ?? STATUS_META.investigating;
+                return (
                   <button
+                    key={item.id}
                     type="button"
                     onClick={() => onOpenInvestigation(item.id)}
-                    className="rounded-md border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] text-slate-700 dark:text-slate-300 hover:border-slate-400 whitespace-nowrap shrink-0"
+                    className={`flex w-full items-center justify-between gap-4 px-5 py-3 text-left transition-colors ${
+                      isCurrent
+                        ? 'bg-blue-500/8'
+                        : 'hover:bg-[#f9fafb] dark:hover:bg-[#161a23]'
+                    }`}
                   >
-                    Open
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-2 text-xs">
+                        <FileText className="h-3.5 w-3.5 shrink-0 text-neutral-400" />
+                        <span className="truncate font-mono font-medium text-neutral-900 dark:text-white">
+                          {item.fileName}
+                        </span>
+                        {isCurrent && (
+                          <span className="font-mono text-[10px] text-blue-600 dark:text-blue-400 shrink-0">
+                            Active
+                          </span>
+                        )}
+                      </div>
+                      <p className="truncate text-[11px] text-neutral-500 dark:text-[#8693ab]">
+                        {item.probableRootCause}
+                      </p>
+                    </div>
+                    <div className="text-right font-mono text-[11px] tabular-nums shrink-0 space-y-0.5">
+                      <div className={statusMeta.textClass}>{statusMeta.label}</div>
+                      <div className="text-neutral-500 dark:text-[#7a869e]">
+                        {item.errorCount} err · {item.criticalCount} crit
+                      </div>
+                    </div>
                   </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
-        </div>
+        </SectionCard>
       </div>
     </div>
   );

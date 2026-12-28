@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { AlertCircle, MessageSquare, Send, X } from 'lucide-react';
 import type { ChatMessage, InvestigationRecord } from '../types/logsense';
+import { FormattedMarkdown } from './ui/DesignSystem';
 
 interface AssistantDrawerProps {
   open: boolean;
@@ -49,12 +50,15 @@ export function AssistantDrawer({
     if (!open) return;
     const timer = setTimeout(() => inputRef.current?.focus(), 60);
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
     };
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       clearTimeout(timer);
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [open, onClose]);
 
@@ -86,26 +90,26 @@ export function AssistantDrawer({
         type="button"
         aria-label="Close AI Assistant drawer"
         onClick={onClose}
-        className="fixed inset-0 bg-black/45 dark:bg-black/60 transition-opacity"
+        className="fixed inset-0 bg-black/50 dark:bg-black/65 transition-opacity"
       />
 
       {/* Drawer Panel */}
-      <aside className="relative z-10 flex h-full w-full max-w-md flex-col border-l border-neutral-200 dark:border-[#262b36] bg-white dark:bg-[#161920] shadow-2xl">
+      <aside className="relative z-10 flex h-full w-full max-w-md flex-col border-l border-[#e3e7ed] dark:border-[#232936] bg-white dark:bg-[#10131a] shadow-2xl">
         {/* Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-neutral-200 dark:border-[#262b36] px-5 py-4">
+        <div className="flex items-start justify-between gap-3 border-b border-[#e3e7ed] dark:border-[#1e2430] px-5 py-4">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <MessageSquare className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
-              <h2 className="text-sm font-semibold text-neutral-900 dark:text-white">
+              <h2 className="font-display text-sm font-semibold text-neutral-900 dark:text-white">
                 AI Assistant
               </h2>
             </div>
             {investigation ? (
-              <p className="mt-0.5 truncate font-mono text-[11px] text-neutral-500 dark:text-neutral-400">
+              <p className="mt-0.5 truncate font-mono text-[11px] text-neutral-500 dark:text-[#8693ab]">
                 {investigation.fileName} · {investigation.summary.totalEntries} entries
               </p>
             ) : (
-              <p className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+              <p className="mt-0.5 text-[11px] text-neutral-500 dark:text-[#8693ab]">
                 Load an investigation to ask grounded questions
               </p>
             )}
@@ -116,7 +120,7 @@ export function AssistantDrawer({
             onClick={onClose}
             aria-label="Close AI Assistant"
             title="Close (Esc)"
-            className="rounded-md p-1.5 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-[#222732] hover:text-neutral-900 dark:hover:text-white"
+            className="rounded-md p-1.5 text-neutral-500 dark:text-[#8693ab] transition-colors hover:bg-neutral-100 dark:hover:bg-[#1c212c] hover:text-neutral-900 dark:hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
@@ -125,10 +129,10 @@ export function AssistantDrawer({
         {/* Body */}
         {!investigation ? (
           <div className="flex flex-1 flex-col items-center justify-center p-8 text-center space-y-3">
-            <p className="text-sm font-medium text-neutral-900 dark:text-white">
+            <p className="font-display text-sm font-medium text-neutral-900 dark:text-white">
               No active investigation
             </p>
-            <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-400">
+            <p className="text-xs leading-relaxed text-neutral-600 dark:text-[#94a0b8]">
               Upload a log file or select a saved incident to ask questions grounded in its exact log lines.
             </p>
             <button
@@ -139,7 +143,7 @@ export function AssistantDrawer({
               }}
               className="rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-500"
             >
-              Upload Logs
+              Upload logs
             </button>
           </div>
         ) : (
@@ -147,11 +151,11 @@ export function AssistantDrawer({
             <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
               {investigation.chatMessages.length === 0 ? (
                 <div className="space-y-4 py-2">
-                  <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-400">
-                    Ask follow-up questions without leaving your investigation. Responses reference exact line numbers so you can click straight into the context panel.
+                  <p className="text-xs leading-relaxed text-neutral-600 dark:text-[#94a0b8]">
+                    Ask follow-up questions without leaving your investigation. Responses reference exact line numbers so you can jump straight into the context panel.
                   </p>
                   <div className="space-y-2">
-                    <p className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                    <p className="text-[11px] font-medium text-neutral-500 dark:text-[#8693ab]">
                       Suggested questions
                     </p>
                     {SUGGESTED_QUESTIONS.map((q) => (
@@ -160,7 +164,7 @@ export function AssistantDrawer({
                         type="button"
                         disabled={sending}
                         onClick={() => onSendQuestion(q)}
-                        className="block w-full rounded-md border border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#0f1115] px-3 py-2 text-left text-xs text-neutral-800 dark:text-neutral-200 transition-colors hover:border-blue-500 hover:text-neutral-900 dark:hover:text-white disabled:opacity-50"
+                        className="block w-full rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f5f6f8] dark:bg-[#0a0c10] px-3 py-2 text-left text-xs text-neutral-800 dark:text-[#e6eaf2] transition-colors hover:border-blue-500 hover:text-neutral-950 dark:hover:text-white disabled:opacity-50"
                       >
                         {q}
                       </button>
@@ -179,32 +183,38 @@ export function AssistantDrawer({
                       className={`max-w-[92%] rounded-lg px-3.5 py-2.5 text-xs leading-relaxed ${
                         msg.role === 'user'
                           ? 'bg-blue-600 text-white'
-                          : 'border border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#0f1115] text-neutral-800 dark:text-neutral-200'
+                          : 'border border-[#e3e7ed] dark:border-[#232936] bg-[#f5f6f8] dark:bg-[#0a0c10] text-neutral-800 dark:text-[#e6eaf2]'
                       }`}
                     >
-                      <div className="whitespace-pre-wrap break-words">{msg.content}</div>
-                      {msg.role === 'assistant' && msg.citations && msg.citations.length > 0 && (
-                        <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-neutral-200 dark:border-[#262b36] pt-2">
-                          <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                            Lines:
-                          </span>
-                          {msg.citations.map((line) => (
-                            <button
-                              key={line}
-                              type="button"
-                              onClick={() => {
-                                onInspectLine(line);
-                                onClose();
-                              }}
-                              className="rounded border border-neutral-300 dark:border-[#2e3442] bg-white dark:bg-[#1b1f27] px-1.5 py-0.5 font-mono text-[11px] text-blue-600 dark:text-blue-400 hover:border-blue-500"
-                            >
-                              L{line}
-                            </button>
-                          ))}
-                        </div>
+                      {msg.role === 'assistant' ? (
+                        <FormattedMarkdown content={msg.content} />
+                      ) : (
+                        <div className="whitespace-pre-wrap break-words">{msg.content}</div>
                       )}
+                      {msg.role === 'assistant' &&
+                        msg.citations &&
+                        msg.citations.length > 0 && (
+                          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-2">
+                            <span className="text-[11px] text-neutral-500 dark:text-[#8693ab]">
+                              Lines:
+                            </span>
+                            {msg.citations.map((line) => (
+                              <button
+                                key={line}
+                                type="button"
+                                onClick={() => {
+                                  onInspectLine(line);
+                                  onClose();
+                                }}
+                                className="rounded border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#161a23] px-1.5 py-0.5 font-mono text-[11px] text-blue-600 dark:text-blue-400 transition-colors hover:border-blue-500"
+                              >
+                                L{line}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                     </div>
-                    <span className="mt-1 font-mono text-[10px] text-neutral-500">
+                    <span className="mt-1 font-mono text-[10px] text-neutral-500 dark:text-[#7a869e]">
                       {msg.role === 'user'
                         ? 'You'
                         : msg.mode === 'gemini'
@@ -217,17 +227,17 @@ export function AssistantDrawer({
               )}
 
               {sending && (
-                <div className="max-w-[85%] rounded-lg border border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#0f1115] p-3.5 space-y-2 animate-pulse">
-                  <div className="h-2.5 w-28 rounded bg-neutral-200 dark:bg-[#262b36]" />
-                  <div className="h-2.5 w-full rounded bg-neutral-200 dark:bg-[#262b36]" />
-                  <div className="h-2.5 w-3/4 rounded bg-neutral-200 dark:bg-[#262b36]" />
+                <div className="max-w-[85%] rounded-lg border border-[#e3e7ed] dark:border-[#232936] bg-[#f5f6f8] dark:bg-[#0a0c10] p-3.5 space-y-2 animate-pulse">
+                  <div className="h-2.5 w-28 rounded bg-neutral-200 dark:bg-[#232936]" />
+                  <div className="h-2.5 w-full rounded bg-neutral-200 dark:bg-[#232936]" />
+                  <div className="h-2.5 w-3/4 rounded bg-neutral-200 dark:bg-[#232936]" />
                 </div>
               )}
 
               {chatError && (
                 <div
                   role="alert"
-                  className="flex items-start gap-2 rounded-lg border border-red-500/40 bg-red-50 dark:bg-red-500/10 px-3 py-2.5 text-xs text-red-700 dark:text-red-300"
+                  className="flex items-start gap-2 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2.5 text-xs text-red-700 dark:text-red-300"
                 >
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
                   <span>{chatError}</span>
@@ -239,7 +249,7 @@ export function AssistantDrawer({
             {/* Footer Input */}
             <form
               onSubmit={handleSubmit}
-              className="border-t border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#0f1115] p-3 flex items-center gap-2"
+              className="border-t border-[#e3e7ed] dark:border-[#1e2430] bg-[#f5f6f8] dark:bg-[#0a0c10] p-3 flex items-center gap-2"
             >
               <input
                 ref={inputRef}
@@ -247,7 +257,7 @@ export function AssistantDrawer({
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 placeholder="Ask about an error, line, or cause..."
-                className="flex-1 rounded-md border border-neutral-300 dark:border-[#2e3442] bg-white dark:bg-[#161920] px-3 py-2 text-xs text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:border-blue-500 focus:outline-none"
+                className="flex-1 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#161a23] px-3 py-2 text-xs text-neutral-900 dark:text-[#e6eaf2] placeholder:text-neutral-400 dark:placeholder:text-[#7a869e] focus:border-blue-500 focus:outline-none"
               />
               <button
                 type="submit"

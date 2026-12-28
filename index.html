@@ -12,8 +12,23 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('logsense_workspace_settings');
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && parsed.theme === 'light') {
+              document.documentElement.classList.remove('dark');
+              return;
+            }
+          }
+        } catch (e) {}
+        document.documentElement.classList.add('dark');
+      })();
+    </script>
   </head>
-  <body class="bg-[#f6f7f9] dark:bg-[#0f1115] text-neutral-900 dark:text-neutral-100 antialiased selection:bg-blue-500/30 selection:text-blue-900 dark:selection:text-blue-100">
+  <body class="bg-[#f5f6f8] dark:bg-[#0a0c10] text-neutral-900 dark:text-[#e6eaf2] antialiased selection:bg-blue-500/30 selection:text-blue-900 dark:selection:text-blue-100">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

@@ -29,10 +29,10 @@ export function ToastContainer({ toasts, onDismiss }: ToastContainerProps) {
               : Info;
         const borderTone =
           toast.variant === 'success'
-            ? 'border-emerald-500/40 bg-white dark:bg-[#161920]'
+            ? 'border-emerald-500/40 bg-white dark:bg-[#161a23]'
             : toast.variant === 'error'
-              ? 'border-red-500/40 bg-white dark:bg-[#161920]'
-              : 'border-blue-500/40 bg-white dark:bg-[#161920]';
+              ? 'border-red-500/40 bg-white dark:bg-[#161a23]'
+              : 'border-blue-500/40 bg-white dark:bg-[#161a23]';
         const iconTone =
           toast.variant === 'success'
             ? 'text-emerald-600 dark:text-emerald-400'
@@ -43,13 +43,16 @@ export function ToastContainer({ toasts, onDismiss }: ToastContainerProps) {
         return (
           <div
             key={toast.id}
-            className={`flex items-start gap-2.5 rounded-lg border p-3.5 shadow-lg shadow-black/15 dark:shadow-black/50 ${borderTone}`}
+            role={toast.variant === 'error' ? 'alert' : 'status'}
+            className={`flex items-start gap-2.5 rounded-lg border p-3.5 shadow-xl shadow-black/15 dark:shadow-black/50 transition-all duration-150 ${borderTone}`}
           >
             <Icon className={`mt-0.5 h-4 w-4 shrink-0 ${iconTone}`} />
             <div className="min-w-0 flex-1">
-              <p className="text-xs font-semibold text-neutral-900 dark:text-white">{toast.title}</p>
+              <p className="text-xs font-semibold text-neutral-900 dark:text-white">
+                {toast.title}
+              </p>
               {toast.description && (
-                <p className="mt-0.5 text-xs text-neutral-600 dark:text-neutral-300 leading-relaxed">
+                <p className="mt-0.5 text-xs leading-relaxed text-neutral-600 dark:text-[#94a0b8]">
                   {toast.description}
                 </p>
               )}
@@ -58,7 +61,7 @@ export function ToastContainer({ toasts, onDismiss }: ToastContainerProps) {
               type="button"
               onClick={() => onDismiss(toast.id)}
               aria-label="Dismiss notification"
-              className="rounded p-0.5 text-neutral-400 hover:bg-neutral-100 dark:hover:bg-[#222732] hover:text-neutral-900 dark:hover:text-white"
+              className="rounded p-0.5 text-neutral-400 hover:bg-neutral-100 dark:hover:bg-[#1c212c] hover:text-neutral-900 dark:hover:text-white"
             >
               <X className="h-3.5 w-3.5" />
             </button>

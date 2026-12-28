@@ -64,33 +64,33 @@ export function AnalysisProgressPanel({ progress }: AnalysisProgressPanelProps) 
     <div
       role="status"
       aria-live="polite"
-      className="rounded-lg border border-neutral-200 dark:border-[#262b36] bg-white dark:bg-[#161920] p-5 space-y-5"
+      className="rounded-lg border border-[#e3e7ed] dark:border-[#232936] bg-white dark:bg-[#10131a] p-5 space-y-5"
     >
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1">
           <p className="text-xs font-medium text-blue-600 dark:text-blue-400">
             Analysis pipeline running
           </p>
-          <h3 className="text-sm font-semibold text-neutral-900 dark:text-white">
+          <h3 className="font-display text-sm font-semibold text-neutral-900 dark:text-white">
             Analyzing{' '}
-            <span className="font-mono text-neutral-700 dark:text-neutral-200">
+            <span className="font-mono text-neutral-700 dark:text-[#e6eaf2]">
               {progress.sourceName}
             </span>
           </h3>
-          <p className="text-xs text-neutral-500 dark:text-neutral-400">{progress.detail}</p>
+          <p className="text-xs text-neutral-500 dark:text-[#8693ab]">{progress.detail}</p>
         </div>
 
         <div className="text-right font-mono tabular-nums">
           <p className="text-lg font-semibold text-neutral-900 dark:text-white">
             {progress.percent}%
           </p>
-          <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+          <p className="text-[11px] text-neutral-500 dark:text-[#8693ab]">
             {elapsedSec}s elapsed
           </p>
         </div>
       </div>
 
-      <div className="h-1.5 w-full overflow-hidden rounded-full bg-neutral-200 dark:bg-[#222732]">
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-neutral-200 dark:bg-[#1c212c]">
         <div
           className="h-full rounded-full bg-blue-500 transition-[width] duration-300"
           style={{ width: `${Math.max(6, progress.percent)}%` }}
@@ -107,10 +107,10 @@ export function AnalysisProgressPanel({ progress }: AnalysisProgressPanelProps) 
               key={stage.id}
               className={`flex items-start gap-2.5 rounded-md border p-3 transition-colors ${
                 isCompleted
-                  ? 'border-emerald-500/30 bg-emerald-500/5'
+                  ? 'border-emerald-500/35 bg-emerald-500/8'
                   : isActive
-                    ? 'border-blue-500/40 bg-blue-500/8'
-                    : 'border-neutral-200 dark:border-[#222732] bg-neutral-50 dark:bg-[#0f1115] opacity-65'
+                    ? 'border-blue-500/45 bg-blue-500/10'
+                    : 'border-[#e3e7ed] dark:border-[#1e2430] bg-[#f5f6f8] dark:bg-[#0a0c10] opacity-65'
               }`}
             >
               <div
@@ -119,7 +119,7 @@ export function AnalysisProgressPanel({ progress }: AnalysisProgressPanelProps) 
                     ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-400'
                     : isActive
                       ? 'bg-blue-500/20 text-blue-700 dark:text-blue-400'
-                      : 'bg-neutral-200 dark:bg-[#222732] text-neutral-500'
+                      : 'bg-neutral-200 dark:bg-[#1c212c] text-neutral-500 dark:text-[#8693ab]'
                 }`}
               >
                 {isCompleted ? (
@@ -132,10 +132,10 @@ export function AnalysisProgressPanel({ progress }: AnalysisProgressPanelProps) 
               </div>
 
               <div className="min-w-0">
-                <p className="text-xs font-medium text-neutral-900 dark:text-neutral-100">
+                <p className="text-xs font-medium text-neutral-900 dark:text-[#e6eaf2]">
                   {stage.label}
                 </p>
-                <p className="mt-0.5 text-[11px] leading-snug text-neutral-600 dark:text-neutral-400">
+                <p className="mt-0.5 text-[11px] leading-snug text-neutral-600 dark:text-[#94a0b8]">
                   {isActive ? progress.detail : stage.fallbackDetail}
                 </p>
               </div>

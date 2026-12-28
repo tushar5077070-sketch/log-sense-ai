@@ -10,10 +10,10 @@ import {
 } from 'lucide-react';
 import type {
   CorrelationChain,
-  LogLevel,
   ParsedLogEntry,
   WorkspaceSettings,
 } from '../types/logsense';
+import { SEVERITY_META } from './ui/DesignSystem';
 
 interface EventContextPanelProps {
   entry: ParsedLogEntry;
@@ -29,16 +29,6 @@ interface EventContextPanelProps {
   onPrev?: () => void;
   onNext?: () => void;
 }
-
-const LEVEL_STYLES: Record<LogLevel, string> = {
-  FATAL: 'text-rose-600 dark:text-rose-400',
-  CRITICAL: 'text-red-600 dark:text-red-400',
-  ERROR: 'text-orange-600 dark:text-orange-400',
-  WARNING: 'text-amber-600 dark:text-amber-400',
-  INFO: 'text-emerald-600 dark:text-emerald-400',
-  DEBUG: 'text-sky-600 dark:text-sky-400',
-  UNKNOWN: 'text-neutral-500 dark:text-neutral-400',
-};
 
 function formatTimestamp(ts: string | null, format: 'utc' | 'local'): string {
   if (!ts) return 'No timestamp';
@@ -90,28 +80,27 @@ export function EventContextPanel({
   };
 
   return (
-    <div className="flex h-full flex-col bg-white dark:bg-[#161920] text-neutral-900 dark:text-neutral-100">
-      {/* Panel Header */}
-      <div className="flex items-start justify-between gap-3 border-b border-neutral-200 dark:border-[#262b36] px-4 py-3.5">
+    <div className="flex h-full flex-col bg-white dark:bg-[#10131a] text-neutral-900 dark:text-[#e6eaf2]">
+      <div className="flex items-start justify-between gap-3 border-b border-[#e3e7ed] dark:border-[#1e2430] px-4 py-3.5">
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
-            <span className={`font-semibold ${LEVEL_STYLES[entry.level]}`}>
+            <span className={`font-semibold ${SEVERITY_META[entry.level].textClass}`}>
               {entry.level}
             </span>
             <span className="text-neutral-400 dark:text-neutral-600" aria-hidden="true">
               ·
             </span>
-            <span className="tabular-nums text-neutral-700 dark:text-neutral-200">
+            <span className="tabular-nums text-neutral-800 dark:text-white">
               Line {entry.lineNumber}
             </span>
             <span className="text-neutral-400 dark:text-neutral-600" aria-hidden="true">
               ·
             </span>
-            <span className="truncate text-neutral-600 dark:text-neutral-400">
+            <span className="truncate text-neutral-600 dark:text-[#94a0b8]">
               {entry.service}
             </span>
           </div>
-          <p className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-neutral-400">
+          <p className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#7a869e]">
             {formatTimestamp(entry.timestamp, settings.timestampFormat)}
             {entry.traceId ? ` · trace ${entry.traceId}` : ''}
           </p>
@@ -126,7 +115,7 @@ export function EventContextPanel({
                 onClick={onPrev}
                 aria-label="Previous event"
                 title="Previous event"
-                className="rounded-md p-1.5 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-[#222732] hover:text-neutral-900 dark:hover:text-white disabled:opacity-35"
+                className="rounded-md p-1.5 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-[#1c212c] hover:text-neutral-900 dark:hover:text-white disabled:opacity-35"
               >
                 <ChevronUp className="h-4 w-4" />
               </button>
@@ -136,7 +125,7 @@ export function EventContextPanel({
                 onClick={onNext}
                 aria-label="Next event"
                 title="Next event"
-                className="rounded-md p-1.5 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-[#222732] hover:text-neutral-900 dark:hover:text-white disabled:opacity-35"
+                className="rounded-md p-1.5 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-[#1c212c] hover:text-neutral-900 dark:hover:text-white disabled:opacity-35"
               >
                 <ChevronDown className="h-4 w-4" />
               </button>
@@ -147,18 +136,16 @@ export function EventContextPanel({
             onClick={onClose}
             aria-label="Close event context panel"
             title="Close (Esc)"
-            className="rounded-md p-1.5 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-[#222732] hover:text-neutral-900 dark:hover:text-white"
+            className="rounded-md p-1.5 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-[#1c212c] hover:text-neutral-900 dark:hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
       </div>
 
-      {/* Scrollable Body */}
       <div className="flex-1 overflow-y-auto px-4 py-4 space-y-5">
-        {/* Primary Message & Quick Actions */}
         <div className="space-y-3">
-          <p className="font-mono text-xs leading-relaxed text-neutral-900 dark:text-neutral-100 break-words">
+          <p className="font-mono text-xs leading-relaxed text-neutral-900 dark:text-[#e6eaf2] break-words">
             {entry.message}
           </p>
 
@@ -174,7 +161,7 @@ export function EventContextPanel({
             <button
               type="button"
               onClick={() => onOpenInExplorer(entry.lineNumber)}
-              className="inline-flex items-center gap-1.5 rounded-md border border-neutral-300 dark:border-[#2e3442] bg-neutral-50 dark:bg-[#1b1f27] px-3 py-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-200 transition-colors hover:border-blue-500 hover:text-neutral-900 dark:hover:text-white whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] px-3 py-1.5 text-xs font-medium text-neutral-800 dark:text-neutral-200 transition-colors hover:border-blue-500 whitespace-nowrap shrink-0"
             >
               Open in Explorer
               <ArrowUpRight className="h-3.5 w-3.5" />
@@ -182,16 +169,15 @@ export function EventContextPanel({
           </div>
         </div>
 
-        {/* Original Raw Log Line(s) & Stack Trace */}
-        <section className="space-y-2 border-t border-neutral-200 dark:border-[#262b36] pt-4">
+        <section className="space-y-2 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-4">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-semibold text-neutral-800 dark:text-neutral-200">
+            <h3 className="text-xs font-semibold text-neutral-800 dark:text-white">
               Original log entry
             </h3>
             <button
               type="button"
               onClick={handleCopyRaw}
-              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-[#222732] hover:text-neutral-900 dark:hover:text-white"
+              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-neutral-600 dark:text-[#94a0b8] hover:bg-neutral-100 dark:hover:bg-[#1c212c] hover:text-neutral-900 dark:hover:text-white"
             >
               {copied ? (
                 <>
@@ -206,33 +192,31 @@ export function EventContextPanel({
               )}
             </button>
           </div>
-          <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-lg border border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#0f1115] p-3 font-mono text-[11px] leading-relaxed text-neutral-800 dark:text-neutral-200">
+          <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f9fafb] dark:bg-[#0a0c10] p-3 font-mono text-[11px] leading-relaxed text-neutral-800 dark:text-[#e6eaf2]">
             {entry.raw}
           </pre>
         </section>
 
-        {/* Normalized Pattern Template */}
         {settings.showNormalizedTemplates && entry.normalizedMessage && (
-          <section className="space-y-1.5 border-t border-neutral-200 dark:border-[#262b36] pt-4">
-            <h3 className="text-xs font-semibold text-neutral-800 dark:text-neutral-200">
+          <section className="space-y-1.5 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-4">
+            <h3 className="text-xs font-semibold text-neutral-800 dark:text-white">
               Normalized pattern
             </h3>
-            <p className="rounded-lg border border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#0f1115] px-3 py-2 font-mono text-[11px] text-neutral-700 dark:text-neutral-300 break-words">
+            <p className="rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f9fafb] dark:bg-[#0a0c10] px-3 py-2 font-mono text-[11px] text-neutral-700 dark:text-[#b4bfd3] break-words">
               {entry.normalizedMessage}
             </p>
           </section>
         )}
 
-        {/* Correlation Note */}
         {matchingChain && (
-          <section className="space-y-1.5 border-t border-neutral-200 dark:border-[#262b36] pt-4">
-            <h3 className="text-xs font-semibold text-neutral-800 dark:text-neutral-200">
+          <section className="space-y-1.5 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-4">
+            <h3 className="text-xs font-semibold text-neutral-800 dark:text-white">
               Related sequence
             </h3>
-            <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-400">
+            <p className="text-xs leading-relaxed text-neutral-600 dark:text-[#94a0b8]">
               {matchingChain.summary}
             </p>
-            <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-neutral-500 dark:text-neutral-400">
+            <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-neutral-500 dark:text-[#8693ab]">
               <span>Services: {matchingChain.relatedServices.join(', ')}</span>
               <span>·</span>
               <button
@@ -246,19 +230,18 @@ export function EventContextPanel({
           </section>
         )}
 
-        {/* Surrounding Context (±5 lines) */}
         {contextLines.length > 0 && (
-          <section className="space-y-2 border-t border-neutral-200 dark:border-[#262b36] pt-4">
+          <section className="space-y-2 border-t border-[#e3e7ed] dark:border-[#1e2430] pt-4">
             <div className="flex items-center justify-between">
-              <h3 className="text-xs font-semibold text-neutral-800 dark:text-neutral-200">
+              <h3 className="text-xs font-semibold text-neutral-800 dark:text-white">
                 Surrounding context
               </h3>
-              <span className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-neutral-400">
+              <span className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#7a869e]">
                 ±5 lines
               </span>
             </div>
 
-            <div className="overflow-hidden rounded-lg border border-neutral-200 dark:border-[#262b36] bg-neutral-50 dark:bg-[#0f1115] divide-y divide-neutral-200 dark:divide-[#1f242f]">
+            <div className="overflow-hidden rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f9fafb] dark:bg-[#0a0c10] divide-y divide-[#e3e7ed] dark:divide-[#1a1f29]">
               {contextLines.map((ctx) => {
                 const isActive = ctx.lineNumber === entry.lineNumber;
                 return (
@@ -270,19 +253,19 @@ export function EventContextPanel({
                     className={`flex w-full items-start gap-2.5 px-3 py-2 text-left font-mono text-[11px] transition-colors ${
                       isActive
                         ? 'bg-blue-500/12 text-neutral-900 dark:text-white'
-                        : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-[#1b1f27] hover:text-neutral-900 dark:hover:text-neutral-200'
+                        : 'text-neutral-600 dark:text-[#94a0b8] hover:bg-neutral-100 dark:hover:bg-[#141821] hover:text-neutral-900 dark:hover:text-white'
                     }`}
                   >
                     <span
                       className={`w-10 shrink-0 tabular-nums ${
                         isActive
                           ? 'font-semibold text-blue-600 dark:text-blue-400'
-                          : 'text-neutral-400 dark:text-neutral-500'
+                          : 'text-neutral-400 dark:text-[#66728a]'
                       }`}
                     >
                       L{ctx.lineNumber}
                     </span>
-                    <span className={`w-16 shrink-0 font-medium ${LEVEL_STYLES[ctx.level]}`}>
+                    <span className={`w-16 shrink-0 font-medium ${SEVERITY_META[ctx.level].textClass}`}>
                       {ctx.level}
                     </span>
                     <span className="min-w-0 flex-1 break-words leading-relaxed">
