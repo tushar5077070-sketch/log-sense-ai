@@ -3,8 +3,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { answerLogQuestion } from '../server/modules/aiAnalyzer.ts';
 import {
+  answerLogQuestion,
+  generateRootCauseAnalysis,
+  resetAiCircuitBreaker,
+} from '../server/modules/aiAnalyzer.ts';
+import {
+  checkDatabaseHealth,
   clearChatMessages,
   deleteAllInvestigations,
   deleteInvestigation,
@@ -20,6 +25,8 @@ import {
   updateInvestigationKnowledge,
   updateInvestigationStatus,
 } from '../server/modules/database.ts';
+import { AnalysisJobQueue, JobQueueFullError } from '../server/modules/jobQueue.ts';
+import { CircuitBreaker, metrics, Semaphore } from '../server/modules/metrics.ts';
 import { createRateLimiter } from '../server/modules/rateLimiter.ts';
 import { csrfOriginCheck } from '../server/modules/session.ts';
 import {
@@ -1621,4 +1628,308 @@ test('timeline CSV export neutralizes leading-whitespace spreadsheet formula inj
   assert.match(csv, /"'=CMD\|calc!A0"/);
   assert.match(csv, /"' =SUM\(A1:A2\)\.log"/);
 });
+
+test('AnalysisJobQueue enforces concurrency cap, queue limit, strict isolation, cancellation, and real counters', async () => {
+  const queue = new AnalysisJobQueue({ maxConcurrent: 2, maxQueueSize: 2 });
+  let peakActive = 0;
+  let active = 0;
+  let cleaned = 0;
+  let releaseFirstBatch!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseFirstBatch = resolve;
+  });
+
+  try {
+    const j1 = queue.enqueue({
+      ownerId: 'user-a',
+      orgId: 'org-a',
+      kind: 'analyze',
+      sourceName: 'first.log',
+      totalBytes: 1024,
+      runner: async (reporter) => {
+        active += 1;
+        peakActive = Math.max(peakActive, active);
+        reporter.stage('parsing', 'Parsing', 'Chunk 1', {
+          linesProcessed: 500,
+          entriesParsed: 450,
+          bytesProcessed: 512,
+          totalBytes: 1024,
+        });
+        await gate;
+        reporter.stage('patterns', 'Patterns', 'Done', {
+          linesProcessed: 1000,
+          entriesParsed: 900,
+          bytesProcessed: 1024,
+          totalBytes: 1024,
+        });
+        active -= 1;
+        return { investigationId: 'inv-1' };
+      },
+      cleanup: () => {
+        cleaned += 1;
+      },
+    });
+
+    const j2 = queue.enqueue({
+      ownerId: 'user-a',
+      orgId: 'org-a',
+      kind: 'analyze',
+      sourceName: 'second.log',
+      runner: async () => {
+        active += 1;
+        peakActive = Math.max(peakActive, active);
+        await gate;
+        active -= 1;
+        return { investigationId: 'inv-2', aiFallbackUsed: true, notice: 'Used local mode' };
+      },
+    });
+
+    const j3 = queue.enqueue({
+      ownerId: 'user-b',
+      orgId: 'org-b',
+      kind: 'analyze',
+      sourceName: 'queued-1.log',
+      runner: async () => ({ investigationId: 'inv-3' }),
+    });
+
+    const j4 = queue.enqueue({
+      ownerId: 'user-a',
+      orgId: 'org-a',
+      kind: 'analyze',
+      sourceName: 'queued-2.log',
+      runner: async () => ({ investigationId: 'inv-4' }),
+    });
+
+    // Queue is now at capacity (2 waiting) -> next enqueue throws JobQueueFullError
+    assert.throws(() => {
+      queue.enqueue({
+        ownerId: 'user-a',
+        orgId: 'org-a',
+        kind: 'analyze',
+        sourceName: 'overflow.log',
+        runner: async () => ({ investigationId: 'inv-5' }),
+      });
+    }, JobQueueFullError);
+
+    // Cross-user / cross-org access MUST return null
+    assert.equal(queue.getJob(j1.id, 'user-b', 'org-b'), null);
+    assert.equal(queue.getJob(j1.id, 'user-a', 'org-b'), null);
+    assert.equal(queue.cancelJob(j3.id, 'user-a', 'org-a'), null);
+
+    // Queued job j3 reports queuePosition 1 and j4 reports queuePosition 2
+    assert.equal(queue.getJob(j3.id, 'user-b', 'org-b')?.queuePosition, 1);
+    assert.equal(queue.getJob(j4.id, 'user-a', 'org-a')?.queuePosition, 2);
+
+    // Cancel queued job j4 before it starts
+    const cancelled = queue.cancelJob(j4.id, 'user-a', 'org-a');
+    assert.equal(cancelled?.status, 'cancelled');
+
+    releaseFirstBatch();
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const s1 = queue.getJob(j1.id, 'user-a', 'org-a')?.status;
+      const s2 = queue.getJob(j2.id, 'user-a', 'org-a')?.status;
+      const s3 = queue.getJob(j3.id, 'user-b', 'org-b')?.status;
+      if (
+        s1 !== 'queued' &&
+        s1 !== 'running' &&
+        s2 !== 'queued' &&
+        s2 !== 'running' &&
+        s3 !== 'queued' &&
+        s3 !== 'running'
+      ) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await queue.drain(5_000);
+
+    const done1 = queue.getJob(j1.id, 'user-a', 'org-a');
+    const done2 = queue.getJob(j2.id, 'user-a', 'org-a');
+    const done3 = queue.getJob(j3.id, 'user-b', 'org-b');
+
+    assert.equal(peakActive, 2);
+    assert.equal(cleaned, 1);
+    assert.equal(done1?.status, 'completed');
+    assert.equal(done1?.progress.linesProcessed, 1000);
+    assert.equal(done1?.progress.entriesParsed, 900);
+    assert.ok(done1?.progress.stageDurationsMs.parsing !== undefined);
+    assert.equal(done2?.status, 'completed_with_fallback');
+    assert.equal(done2?.aiFallbackUsed, true);
+    assert.equal(done3?.status, 'completed');
+  } finally {
+    queue.dispose();
+  }
+});
+
+test('CircuitBreaker transitions closed -> open -> half-open -> closed and Semaphore caps concurrency', async () => {
+  const breaker = new CircuitBreaker({ failureThreshold: 2, cooldownMs: 100 });
+  assert.equal(breaker.canExecute(0), true);
+  assert.equal(breaker.snapshot(0).state, 'closed');
+
+  breaker.recordFailure('timeout', 10);
+  assert.equal(breaker.snapshot(10).state, 'closed');
+  breaker.recordFailure('timeout', 20);
+  assert.equal(breaker.snapshot(20).state, 'open');
+  assert.equal(breaker.canExecute(50), false);
+
+  // After cooldown passes, transitions to half-open allowing a probe
+  assert.equal(breaker.canExecute(125), true);
+  assert.equal(breaker.snapshot(125).state, 'half-open');
+
+  // Probe failure re-opens immediately
+  breaker.recordFailure('503', 130);
+  assert.equal(breaker.snapshot(130).state, 'open');
+
+  // After second cooldown, success resets to closed
+  assert.equal(breaker.canExecute(240), true);
+  breaker.recordSuccess();
+  assert.equal(breaker.snapshot(240).state, 'closed');
+  assert.equal(breaker.snapshot(240).consecutiveFailures, 0);
+
+  // Semaphore concurrency cap
+  const sem = new Semaphore(2);
+  let active = 0;
+  let maxActive = 0;
+  await Promise.all(
+    Array.from({ length: 6 }, async () => {
+      const release = await sem.acquire();
+      try {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((r) => setTimeout(r, 15));
+      } finally {
+        active -= 1;
+        release();
+      }
+    })
+  );
+  assert.equal(maxActive, 2);
+});
+
+test('generateRootCauseAnalysis falls back cleanly to local report when fallbackToLocalOnError is enabled', async () => {
+  const prevKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'invalid-test-key-for-fallback-check';
+  resetAiCircuitBreaker();
+
+  try {
+    const parsed = parseLogContent(
+      [
+        '2026-12-01T10:00:00Z ERROR [order-svc] ConnectionAcquireTimeoutError pool exhausted',
+        '2026-12-01T10:00:02Z CRITICAL [api-gw] HTTP 503 upstream timeout',
+      ].join('\n'),
+      'fallback_check.log'
+    );
+    const clusters = clusterErrorPatterns(parsed.entries);
+    const { summary, timeSeries } = analyzeLogMetrics(parsed.entries, parsed.totalRawLines, 0);
+    const anomalies = detectFrequencyAnomalies(timeSeries, parsed.entries);
+    const chains = buildCorrelationChains(parsed.entries);
+
+    const report = await generateRootCauseAnalysis(
+      'fallback_check.log',
+      parsed.entries,
+      summary,
+      clusters,
+      anomalies,
+      chains,
+      { fallbackToLocalOnError: true }
+    );
+    assert.equal(report.mode, 'local-heuristic');
+    assert.ok(report.probableRootCause.length > 0);
+    assert.ok(report.notice && report.notice.length > 0);
+  } finally {
+    if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevKey;
+    resetAiCircuitBreaker();
+  }
+});
+
+test('database fast-path queries, LRU cache invalidation, checkDatabaseHealth, and metrics percentiles work properly', () => {
+  const owner = `perf-owner-${crypto.randomUUID()}`;
+  const org = `perf-org-${crypto.randomUUID()}`;
+  const id = crypto.randomUUID();
+  const parsed = parseLogContent(
+    [
+      '2026-12-01T10:00:00Z ERROR [billing-svc] Payment timeout',
+      '2026-12-01T10:00:02Z WARN [auth-svc] Token retry',
+    ].join('\n'),
+    'perf_cache.log'
+  );
+  const clusters = clusterErrorPatterns(parsed.entries);
+  const { summary, timeSeries } = analyzeLogMetrics(parsed.entries, parsed.totalRawLines, 0);
+  const anomalies = detectFrequencyAnomalies(timeSeries, parsed.entries);
+  const chains = buildCorrelationChains(parsed.entries);
+  const rootCauseReport = runLocalRuleBasedAnalysis(
+    parsed.entries,
+    summary,
+    clusters,
+    anomalies,
+    chains
+  );
+
+  try {
+    saveInvestigation(
+      {
+        id,
+        fileName: 'perf_cache.log',
+        fileFormat: 'log',
+        fileSizeBytes: 128,
+        status: 'open',
+        createdAt: new Date().toISOString(),
+        summary,
+        timeSeries,
+        errorClusters: clusters,
+        anomalies,
+        correlationChains: chains,
+        redaction: { redactionCount: 0, redactionTypes: [] },
+        rootCauseReport,
+        logEntries: parsed.entries,
+        chatMessages: [],
+      },
+      owner,
+      org
+    );
+
+    const list = listInvestigations(owner, org);
+    assert.equal(list.length, 1);
+    assert.deepEqual(list[0].services, ['billing-svc', 'auth-svc']);
+
+    const fps = listIncidentFingerprints(owner, org);
+    assert.equal(fps.length, 1);
+    assert.equal(fps[0].id, id);
+    assert.ok(fps[0].templates.length >= 1);
+
+    // Warm LRU cache and verify clone safety
+    const cached1 = getInvestigationById(id, owner, org);
+    assert.ok(cached1);
+    cached1.fileName = 'mutated-in-memory.log';
+    const cached2 = getInvestigationById(id, owner, org);
+    assert.equal(cached2?.fileName, 'perf_cache.log');
+
+    // Update invalidates cache immediately
+    updateInvestigationStatus(id, owner, 'resolved', org);
+    const afterUpdate = getInvestigationById(id, owner, org);
+    assert.equal(afterUpdate?.status, 'resolved');
+
+    // Delete invalidates cache immediately
+    assert.equal(deleteInvestigation(id, owner, org), true);
+    assert.equal(getInvestigationById(id, owner, org), null);
+
+    // Health check succeeds
+    const health = checkDatabaseHealth();
+    assert.equal(health.ok, true);
+    assert.ok(health.latencyMs >= 0);
+
+    // Metrics summary tracks latency percentiles
+    metrics.recordHttp(200, 12);
+    metrics.recordHttp(500, 88);
+    const snap = metrics.snapshot();
+    assert.ok(snap.http.requestsTotal >= 2);
+    assert.ok(snap.http.latency.p95Ms >= snap.http.latency.p50Ms);
+    assert.ok(snap.memoryMb.rss > 0);
+  } finally {
+    deleteInvestigation(id, owner, org);
+  }
+});
+
 

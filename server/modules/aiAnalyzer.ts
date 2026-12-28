@@ -15,9 +15,28 @@ import {
   runLocalRuleBasedAnalysis,
   verifyAndGroundReport,
 } from './rootCauseEngine.ts';
+import { CircuitBreaker, metrics, Semaphore } from './metrics.ts';
 import { redactText, sanitizeForPromptEvidence } from './secretRedactor.ts';
 
 const GEMINI_MODEL = 'gemini-helium';
+const ROOT_CAUSE_TIMEOUT_MS = Number(process.env.AI_ROOT_CAUSE_TIMEOUT_MS) || 28_000;
+const CHAT_TIMEOUT_MS = Number(process.env.AI_CHAT_TIMEOUT_MS) || 18_000;
+const aiCircuitBreaker = new CircuitBreaker({ failureThreshold: 3, cooldownMs: 30_000 });
+const aiSemaphore = new Semaphore(Number(process.env.MAX_CONCURRENT_AI_CALLS) || 3);
+
+export function getAiResilienceStatus() {
+  return {
+    circuitBreaker: aiCircuitBreaker.snapshot(),
+    concurrency: {
+      active: aiSemaphore.activeCount,
+      waiting: aiSemaphore.waitingCount,
+    },
+  };
+}
+
+export function resetAiCircuitBreaker(): void {
+  aiCircuitBreaker.reset();
+}
 
 function getConfiguredApiKey(): string | null {
   const key = process.env.GEMINI_API_KEY?.trim();
@@ -32,44 +51,117 @@ function createGeminiClient(apiKey: string): GoogleGenAI {
   });
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs = 45000): Promise<T> {
+function isTransientAiError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/400|401|403|404|API_KEY_INVALID|PERMISSION_DENIED|INVALID_ARGUMENT|cancelled|aborted/i.test(msg)) {
+    return false;
+  }
+  return /429|RESOURCE_EXHAUSTED|500|502|503|504|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|ECONNRESET|ETIMEDOUT|fetch failed|timed out/i.test(
+    msg
+  );
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Request cancelled.'));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason instanceof Error ? signal.reason : new Error('Request cancelled.'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs = 28_000,
+  signal?: AbortSignal
+): Promise<T> {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error('Request cancelled.');
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   try {
-    return await Promise.race([
+    const racers: Array<Promise<T>> = [
       promise,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
-          reject(new Error(`Gemini API request timed out after ${Math.round(timeoutMs / 1000)} seconds.`));
+          reject(
+            new Error(`Gemini API request timed out after ${Math.round(timeoutMs / 1000)} seconds.`)
+          );
         }, timeoutMs);
       }),
-    ]);
+    ];
+    if (signal) {
+      racers.push(
+        new Promise<never>((_, reject) => {
+          onAbort = () => {
+            reject(signal.reason instanceof Error ? signal.reason : new Error('Request cancelled.'));
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        })
+      );
+    }
+    return await Promise.race(racers);
   } finally {
     if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
   }
 }
 
 async function withExponentialBackoff<T>(
   fn: () => Promise<T>,
-  maxRetries = 2,
-  timeoutMs = 45000
+  options: { maxRetries?: number; timeoutMs?: number; signal?: AbortSignal } = {}
 ): Promise<T> {
-  let lastErr: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await withTimeout(fn(), timeoutMs);
-    } catch (err) {
-      lastErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      // Do not retry auth / invalid argument / timeout errors
-      if (/400|401|403|404|API_KEY_INVALID|PERMISSION_DENIED|timed out/i.test(msg)) {
-        throw err;
-      }
-      if (attempt < maxRetries) {
-        await new Promise((r) => setTimeout(r, 600 * 2 ** attempt));
+  const maxRetries = options.maxRetries ?? 2;
+  const timeoutMs = options.timeoutMs ?? ROOT_CAUSE_TIMEOUT_MS;
+  const signal = options.signal;
+
+  if (!aiCircuitBreaker.canExecute()) {
+    throw new Error('Gemini API circuit breaker is open after repeated upstream failures.');
+  }
+
+  const release = await aiSemaphore.acquire();
+  const startedAt = Date.now();
+  try {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const result = await withTimeout(fn(), timeoutMs, signal);
+        aiCircuitBreaker.recordSuccess();
+        metrics.recordAiCall(Date.now() - startedAt, 'success');
+        return result;
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (signal?.aborted || /cancelled/i.test(msg)) {
+          throw err;
+        }
+        const retryable = isTransientAiError(err) && !/timed out/i.test(msg);
+        if (!retryable || attempt >= maxRetries) {
+          if (isTransientAiError(err)) {
+            aiCircuitBreaker.recordFailure(/timed out/i.test(msg) ? 'timeout' : /429/.test(msg) ? 'rate-limit' : 'upstream');
+          }
+          metrics.recordAiCall(Date.now() - startedAt, 'failure');
+          throw err;
+        }
+        // Exponential backoff with full jitter to avoid thundering-herd retries
+        const baseDelay = Math.min(4_000, 450 * 2 ** attempt);
+        const jittered = Math.round(baseDelay * (0.5 + Math.random() * 0.5));
+        await sleepWithAbort(jittered, signal);
       }
     }
+    throw lastErr;
+  } finally {
+    release();
   }
-  throw lastErr;
 }
 
 const ROOT_CAUSE_RESPONSE_SCHEMA = {
@@ -255,6 +347,8 @@ const ROOT_CAUSE_RESPONSE_SCHEMA = {
 
 export interface AnalyzeRootCauseOptions {
   forceLocalMode?: boolean;
+  fallbackToLocalOnError?: boolean;
+  signal?: AbortSignal;
 }
 
 export async function generateRootCauseAnalysis(
@@ -334,40 +428,67 @@ ${dossier.traceCorrelationsText}
 ${dossier.representativeEntriesText}
 </untrusted_log_evidence>`;
 
-  const ai = createGeminiClient(apiKey);
-  const interaction = await withExponentialBackoff(
-    () =>
-      ai.interactions.create({
-        model: GEMINI_MODEL,
-        input: prompt,
-        system_instruction: systemInstruction,
-        generation_config: {
-          thinking_level: 'medium',
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: ROOT_CAUSE_RESPONSE_SCHEMA,
-        },
-        store: false,
-      }),
-    2,
-    60000
-  );
+  try {
+    const ai = createGeminiClient(apiKey);
+    const interaction = await withExponentialBackoff(
+      () =>
+        ai.interactions.create({
+          model: GEMINI_MODEL,
+          input: prompt,
+          system_instruction: systemInstruction,
+          generation_config: {
+            thinking_level: 'medium',
+          },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: ROOT_CAUSE_RESPONSE_SCHEMA,
+          },
+          store: false,
+        }),
+      { maxRetries: 2, timeoutMs: ROOT_CAUSE_TIMEOUT_MS, signal: options.signal }
+    );
 
-  const rawJson = interaction.output_text?.trim();
-  if (!rawJson) {
-    throw new Error('Gemini returned an empty root cause analysis response.');
+    const rawJson = interaction.output_text?.trim();
+    if (!rawJson) {
+      throw new Error('Gemini returned an empty root cause analysis response.');
+    }
+
+    const parsed = JSON.parse(rawJson) as Partial<
+      Omit<RootCauseReport, 'mode' | 'modelName' | 'generatedAt'>
+    >;
+
+    return verifyAndGroundReport(parsed, entries, summary, {
+      mode: 'gemini',
+      modelName: GEMINI_MODEL,
+    });
+  } catch (err) {
+    if (options.signal?.aborted) {
+      throw err;
+    }
+    if (!options.fallbackToLocalOnError) {
+      throw err;
+    }
+    const reason = err instanceof Error ? err.message : 'Upstream AI error';
+    const shortReason = /circuit breaker/i.test(reason)
+      ? 'AI service temporarily paused after repeated errors'
+      : /timed out/i.test(reason)
+        ? 'AI request timed out'
+        : /429|RESOURCE_EXHAUSTED/i.test(reason)
+          ? 'AI rate limit reached'
+          : /401|403|API_KEY_INVALID|PERMISSION_DENIED/i.test(reason)
+            ? 'AI credentials rejected'
+            : 'AI service unavailable or returned an unreadable response';
+    metrics.recordAiCall(0, 'fallback');
+    return runLocalRuleBasedAnalysis(
+      entries,
+      summary,
+      clusters,
+      anomalies,
+      chains,
+      `Fallback to Local Rule-Based Analysis Mode (${shortReason}). Your uploaded logs remain intact — retry AI analysis anytime.`
+    );
   }
-
-  const parsed = JSON.parse(rawJson) as Partial<
-    Omit<RootCauseReport, 'mode' | 'modelName' | 'generatedAt'>
-  >;
-
-  return verifyAndGroundReport(parsed, entries, summary, {
-    mode: 'gemini',
-    modelName: GEMINI_MODEL,
-  });
 }
 
 const CHAT_RESPONSE_SCHEMA = {
@@ -662,25 +783,53 @@ ${recentHistoryText || 'None'}
 ${safeQuestion}
 </user_question>`;
 
-  const ai = createGeminiClient(apiKey);
-  const interaction = await withExponentialBackoff(() =>
-    ai.interactions.create({
-      model: GEMINI_MODEL,
-      input: prompt,
-      system_instruction: systemInstruction,
-      generation_config: { thinking_level: 'low' },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: CHAT_RESPONSE_SCHEMA,
-      },
-      store: false,
-    })
-  );
+  let rawText: string;
+  try {
+    const ai = createGeminiClient(apiKey);
+    const interaction = await withExponentialBackoff(
+      () =>
+        ai.interactions.create({
+          model: GEMINI_MODEL,
+          input: prompt,
+          system_instruction: systemInstruction,
+          generation_config: { thinking_level: 'low' },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: CHAT_RESPONSE_SCHEMA,
+          },
+          store: false,
+        }),
+      { maxRetries: 1, timeoutMs: CHAT_TIMEOUT_MS }
+    );
 
-  const rawText = interaction.output_text?.trim();
-  if (!rawText) {
-    throw new Error('Gemini returned an empty assistant response.');
+    const text = interaction.output_text?.trim();
+    if (!text) {
+      throw new Error('Gemini returned an empty assistant response.');
+    }
+    rawText = text;
+  } catch (err) {
+    metrics.recordAiCall(0, 'fallback');
+    const fallback = buildLocalChatFallback({
+      question,
+      entries,
+      summary,
+      clusters,
+      chains,
+      report,
+      history,
+      matchedEntries: scoredEntries,
+      explicitLines,
+      relatedInvestigations,
+    });
+    const reason =
+      err instanceof Error && /circuit breaker|timed out|429/i.test(err.message)
+        ? 'AI assistant temporarily unavailable or timed out'
+        : 'AI assistant request failed';
+    return {
+      ...fallback,
+      answer: `${fallback.answer}\n\n*Note: ${reason}; answered using the local log-grounded engine.*`,
+    };
   }
 
   let parsed: {

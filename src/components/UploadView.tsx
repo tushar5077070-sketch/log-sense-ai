@@ -13,6 +13,7 @@ interface UploadViewProps {
   onUploadFile: (file: File, mode: 'auto' | 'local') => void;
   onAnalyzePaste: (fileName: string, content: string, mode: 'auto' | 'local') => void;
   onRunSample: (sampleId: string, mode: 'auto' | 'local') => void;
+  onCancelAnalysis?: () => void;
 }
 
 interface FilePreviewMeta {
@@ -65,6 +66,7 @@ export function UploadView({
   onUploadFile,
   onAnalyzePaste,
   onRunSample,
+  onCancelAnalysis,
 }: UploadViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [inputTab, setInputTab] = useState<'file' | 'paste'>('file');
@@ -158,7 +160,9 @@ export function UploadView({
         description="Supports .log, .txt, .csv, .json, .jsonl, and .ndjson files up to 15 MB. Automatically detects log format, extracts structured fields, and opens the incident timeline."
       />
 
-      {loading && progress && <AnalysisProgressPanel progress={progress} />}
+      {loading && progress && (
+        <AnalysisProgressPanel progress={progress} onCancel={onCancelAnalysis} />
+      )}
 
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
         <div className="xl:col-span-2 rounded-lg border border-[#e3e7ed] dark:border-[#232936] bg-white dark:bg-[#10131a] p-6 space-y-5">

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
@@ -14,9 +15,15 @@ import type {
   InvestigationStatus,
   MatchVerdict,
 } from './src/types/logsense.ts';
-import { answerLogQuestion, generateRootCauseAnalysis } from './server/modules/aiAnalyzer.ts';
 import {
+  answerLogQuestion,
+  generateRootCauseAnalysis,
+  getAiResilienceStatus,
+} from './server/modules/aiAnalyzer.ts';
+import {
+  checkDatabaseHealth,
   clearChatMessages,
+  closeDatabase,
   deleteAllInvestigations,
   deleteInvestigation,
   findSimilarInvestigations,
@@ -40,6 +47,12 @@ import {
   findSimilarIncidentMatches,
   INCIDENT_CATEGORIES,
 } from './server/modules/incidentIntelligence.ts';
+import {
+  AnalysisJobQueue,
+  JobQueueFullError,
+  type JobReporter,
+} from './server/modules/jobQueue.ts';
+import { metrics } from './server/modules/metrics.ts';
 import { createRateLimiter } from './server/modules/rateLimiter.ts';
 import {
   csrfOriginCheck,
@@ -99,8 +112,59 @@ function sanitizeFileName(rawName: string, fallback = 'application.log'): string
   return cleaned;
 }
 
+const UPLOAD_TEMP_DIR = path.join(os.tmpdir(), 'logsense-uploads');
+const UPLOAD_SWEEP_MAX_AGE_MS = 30 * 60_000;
+
+function ensureUploadTempDir(): string {
+  fs.mkdirSync(UPLOAD_TEMP_DIR, { recursive: true, mode: 0o700 });
+  return UPLOAD_TEMP_DIR;
+}
+
+function sweepStaleTempUploads(maxAgeMs = UPLOAD_SWEEP_MAX_AGE_MS): number {
+  let removed = 0;
+  try {
+    if (!fs.existsSync(UPLOAD_TEMP_DIR)) return 0;
+    const cutoff = Date.now() - maxAgeMs;
+    for (const entry of fs.readdirSync(UPLOAD_TEMP_DIR)) {
+      const fullPath = path.join(UPLOAD_TEMP_DIR, entry);
+      try {
+        const st = fs.statSync(fullPath);
+        if (st.isFile() && st.mtimeMs < cutoff) {
+          fs.unlinkSync(fullPath);
+          removed += 1;
+        }
+      } catch {
+        // Ignore race with active unlink
+      }
+    }
+  } catch {
+    // Ignore sweep errors on restricted filesystems
+  }
+  return removed;
+}
+
+async function safeUnlink(filePath?: string | null): Promise<void> {
+  if (!filePath) return;
+  try {
+    await fs.promises.unlink(filePath);
+  } catch {
+    // Ignore ENOENT or already-cleaned files
+  }
+}
+
 const upload = multer({
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      try {
+        cb(null, ensureUploadTempDir());
+      } catch (err) {
+        cb(err instanceof Error ? err : new Error('Temp upload directory unavailable'), '');
+      }
+    },
+    filename: (_req, _file, cb) => {
+      cb(null, `${crypto.randomUUID()}.upload`);
+    },
+  }),
   limits: {
     fileSize: MAX_UPLOAD_BYTES,
     files: 1,
@@ -193,78 +257,263 @@ function validateLogBuffer(buffer: Buffer, originalName: string): Buffer {
   return buffer;
 }
 
-async function* chunkBufferLines(
-  buffer: Buffer,
-  scrubber: StreamingRedactor
+async function validateLogFileStream(filePath: string, originalName: string): Promise<number> {
+  const ext = path.extname(originalName).toLowerCase();
+  if (!ALLOWED_EXTENSIONS.has(ext)) {
+    throw new Error(
+      `Unsupported file format (${ext || 'no extension'}). Please upload a .log, .txt, .csv, .json, .jsonl, or .ndjson file.`
+    );
+  }
+  const stat = await fs.promises.stat(filePath);
+  if (stat.size === 0) {
+    throw new Error('The uploaded file is empty.');
+  }
+  if (stat.size > MAX_UPLOAD_BYTES) {
+    throw new Error('File too large. Uploaded file exceeds the 15 MB size limit.');
+  }
+
+  let totalBytes = 0;
+  let controlCount = 0;
+  let checkedHeader = false;
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+
+  const stream = fs.createReadStream(filePath, { highWaterMark: STREAM_CHUNK_BYTES });
+  try {
+    for await (const rawChunk of stream) {
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      if (!checkedHeader) {
+        checkedHeader = true;
+        for (const sig of BINARY_SIGNATURES) {
+          if (
+            chunk.byteLength >= sig.bytes.length &&
+            sig.bytes.every((b, idx) => chunk[idx] === b)
+          ) {
+            throw new Error(
+              `Unsupported binary file (${sig.label}). Please upload plain-text or structured JSON logs.`
+            );
+          }
+        }
+      }
+
+      for (let i = 0; i < chunk.byteLength; i++) {
+        const b = chunk[i];
+        if (b === 0) {
+          throw new Error(
+            'Binary files are not supported. Please upload UTF-8 text logs (.log, .txt, .csv, .json, .jsonl, .ndjson).'
+          );
+        }
+        if (b < 0x09 || (b > 0x0d && b < 0x20 && b !== 0x1b)) {
+          controlCount++;
+        }
+      }
+
+      totalBytes += chunk.byteLength;
+      try {
+        decoder.decode(chunk, { stream: true });
+      } catch {
+        throw new Error(
+          'Unsupported character encoding. Please convert the log file to UTF-8 and try again.'
+        );
+      }
+    }
+    try {
+      decoder.decode();
+    } catch {
+      throw new Error(
+        'Unsupported character encoding. Please convert the log file to UTF-8 and try again.'
+      );
+    }
+  } finally {
+    stream.destroy();
+  }
+
+  if (totalBytes > 0 && controlCount / totalBytes > 0.05) {
+    throw new Error(
+      'File contains excessive non-printable binary characters. Please upload UTF-8 text or JSON logs.'
+    );
+  }
+  return totalBytes;
+}
+
+async function* chunkSourceLines(
+  source: { rawBuffer?: Buffer; filePath?: string },
+  scrubber: StreamingRedactor,
+  options?: { signal?: AbortSignal; onBytes?: (bytesRead: number) => void }
 ): AsyncGenerator<string> {
   const decoder = new TextDecoder('utf-8');
   let carry = '';
-  for (let offset = 0; offset < buffer.byteLength; offset += STREAM_CHUNK_BYTES) {
-    const end = Math.min(buffer.byteLength, offset + STREAM_CHUNK_BYTES);
-    const decoded = decoder.decode(buffer.subarray(offset, end), { stream: end < buffer.byteLength });
+  let bytesRead = 0;
+
+  const processChunk = function* (chunk: Buffer, isLast: boolean): Generator<string> {
+    bytesRead += chunk.byteLength;
+    options?.onBytes?.(bytesRead);
+    const decoded = decoder.decode(chunk, { stream: !isLast });
     const combined = (carry + decoded).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     const lines = combined.split('\n');
     carry = lines.pop() ?? '';
     if (lines.length > 0) {
       yield lines.map((line) => scrubber.redactLine(line)).join('\n') + '\n';
     }
+  };
+
+  if (source.filePath) {
+    const stream = fs.createReadStream(source.filePath, { highWaterMark: STREAM_CHUNK_BYTES });
+    try {
+      for await (const rawChunk of stream) {
+        if (options?.signal?.aborted) {
+          throw new Error('Job cancelled by user.');
+        }
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+        yield* processChunk(chunk, false);
+      }
+    } finally {
+      stream.destroy();
+    }
+  } else if (source.rawBuffer) {
+    const buffer = source.rawBuffer;
+    for (let offset = 0; offset < buffer.byteLength; offset += STREAM_CHUNK_BYTES) {
+      if (options?.signal?.aborted) {
+        throw new Error('Job cancelled by user.');
+      }
+      const end = Math.min(buffer.byteLength, offset + STREAM_CHUNK_BYTES);
+      yield* processChunk(buffer.subarray(offset, end), end >= buffer.byteLength);
+    }
   }
+
   const tail = carry + decoder.decode();
   if (tail.length > 0) {
     yield scrubber.redactLine(tail);
   }
 }
 
+const STAGE_TOTAL = 6;
+const STAGE_ORDER: AnalysisStageId[] = [
+  'reading',
+  'parsing',
+  'patterns',
+  'correlating',
+  'root-cause',
+  'recommendations',
+];
+
 type ProgressCallback = (
   stage: AnalysisStageId,
   label: string,
   detail: string,
-  percent: number
+  percent: number,
+  counters?: {
+    linesProcessed?: number;
+    entriesParsed?: number;
+    bytesProcessed?: number;
+    totalBytes?: number;
+  }
 ) => void;
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new Error('Job cancelled by user.');
+  }
+}
+
 async function runFullAnalysisPipeline(params: {
-  rawBuffer: Buffer;
+  rawBuffer?: Buffer;
+  filePath?: string;
   fileName: string;
   fileSizeBytes: number;
   ownerId: string;
+  orgId?: string;
   forceLocalMode?: boolean;
   onProgress?: ProgressCallback;
-}): Promise<InvestigationRecord> {
-  const { rawBuffer, fileName, fileSizeBytes, ownerId, forceLocalMode, onProgress } = params;
+  reporter?: JobReporter;
+  signal?: AbortSignal;
+}): Promise<{ investigation: InvestigationRecord; aiFallbackUsed: boolean; notice?: string }> {
+  const pipelineStartedAt = performance.now();
+  const {
+    rawBuffer,
+    filePath,
+    fileName,
+    fileSizeBytes,
+    ownerId,
+    forceLocalMode,
+    onProgress,
+    reporter,
+  } = params;
+  const orgId = params.orgId ?? ownerId;
+  const signal = params.signal ?? reporter?.signal;
 
-  onProgress?.(
+  let latestBytes = 0;
+  let latestLines = 0;
+  let latestEntries = 0;
+
+  const reportStage = (stage: AnalysisStageId, label: string, detail: string) => {
+    const stageIdx = Math.max(1, STAGE_ORDER.indexOf(stage) + 1);
+    const counters = {
+      linesProcessed: latestLines,
+      entriesParsed: latestEntries,
+      bytesProcessed: latestBytes,
+      totalBytes: fileSizeBytes,
+    };
+    reporter?.stage(stage, label, detail, counters);
+    onProgress?.(stage, label, detail, Math.round((stageIdx / STAGE_TOTAL) * 100), counters);
+  };
+
+  throwIfAborted(signal);
+  reportStage(
     'reading',
     'Streaming & scrubbing log entries',
-    `Validating ${fileName} (${(fileSizeBytes / 1024).toFixed(1)} KB) and redacting sensitive tokens`,
-    14
+    `Validating ${fileName} (${(fileSizeBytes / 1024).toFixed(1)} KB) and redacting sensitive tokens`
   );
   const redactionTracker = createRedactionTracker();
   const scrubber = new StreamingRedactor(redactionTracker);
 
-  onProgress?.(
+  throwIfAborted(signal);
+  reportStage(
     'parsing',
     'Detecting format & extracting fields',
-    `Parsing ${fileName} in ${Math.round(STREAM_CHUNK_BYTES / 1024)} KB chunks`,
-    28
+    `Parsing ${fileName} in ${Math.round(STREAM_CHUNK_BYTES / 1024)} KB chunks`
   );
   const parsed = await parseLogStream(
-    chunkBufferLines(rawBuffer, scrubber),
+    chunkSourceLines({ rawBuffer, filePath }, scrubber, {
+      signal,
+      onBytes: (read) => {
+        latestBytes = read;
+      },
+    }),
     fileName,
     {
-      onChunk: ({ linesProcessed }) => {
-        if (linesProcessed > 0 && linesProcessed % 10000 === 0) {
+      onChunk: ({ linesProcessed, entriesParsed }) => {
+        latestLines = linesProcessed;
+        latestEntries = entriesParsed;
+        reporter?.counters({
+          linesProcessed: latestLines,
+          entriesParsed: latestEntries,
+          bytesProcessed: latestBytes,
+          totalBytes: fileSizeBytes,
+          detail: `Processed ${linesProcessed.toLocaleString()} line(s) · ${entriesParsed.toLocaleString()} entries parsed`,
+        });
+        if (linesProcessed > 0 && linesProcessed % 5000 === 0) {
           onProgress?.(
             'parsing',
             'Detecting format & extracting fields',
             `Processed ${linesProcessed.toLocaleString()} line(s) from ${fileName}`,
-            34
+            Math.round((2 / STAGE_TOTAL) * 100),
+            {
+              linesProcessed: latestLines,
+              entriesParsed: latestEntries,
+              bytesProcessed: latestBytes,
+              totalBytes: fileSizeBytes,
+            }
           );
         }
       },
     }
   );
+  latestBytes = fileSizeBytes;
+  latestLines = parsed.totalRawLines;
+  latestEntries = parsed.entries.length;
   const redaction = toRedactionSummary(redactionTracker);
 
+  throwIfAborted(signal);
   const errorClusters = clusterErrorPatterns(parsed.entries);
   const duplicateSummary = summarizeDuplicates(parsed.entries, errorClusters);
 
@@ -280,19 +529,18 @@ async function runFullAnalysisPipeline(params: {
     }
   );
 
-  onProgress?.(
+  reportStage(
     'patterns',
     'Detecting duplicates & anomalies',
-    `Found ${duplicateSummary.exactDuplicateEvents} duplicate(s) and ${errorClusters.length} pattern(s) (${parsed.formatDetection.label})`,
-    48
+    `Found ${duplicateSummary.exactDuplicateEvents} duplicate(s) and ${errorClusters.length} pattern(s) (${parsed.formatDetection.label})`
   );
   const anomalies = detectFrequencyAnomalies(timeSeries, parsed.entries);
 
-  onProgress?.(
+  throwIfAborted(signal);
+  reportStage(
     'correlating',
     'Correlating related events',
-    `Tracing precursor signals across ${summary.services.length} service(s)`,
-    62
+    `Tracing precursor signals across ${summary.services.length} service(s)`
   );
   const correlationChains = buildCorrelationChains(parsed.entries);
   const causalityGraph = buildCausalityGraph(
@@ -301,29 +549,16 @@ async function runFullAnalysisPipeline(params: {
     correlationChains
   );
 
-  onProgress?.(
-    'root-cause',
-    'Identifying probable root causes',
-    forceLocalMode || !isGeminiConfigured()
-      ? 'Running deterministic local rule engine'
-      : 'Analyzing structured evidence with Gemini AI',
-    78
-  );
-  const rootCauseReport = await generateRootCauseAnalysis(
+  // Save a durable baseline investigation using deterministic local heuristics BEFORE calling
+  // Gemini so a failed, timed-out, or cancelled AI call never corrupts or loses uploaded data.
+  const baselineReport = await generateRootCauseAnalysis(
     fileName,
     parsed.entries,
     summary,
     errorClusters,
     anomalies,
     correlationChains,
-    { forceLocalMode }
-  );
-
-  onProgress?.(
-    'recommendations',
-    'Generating recommendations',
-    'Finalizing remediation guidance and saving investigation',
-    94
+    { forceLocalMode: true }
   );
 
   const hasFailures =
@@ -332,9 +567,9 @@ async function runFullAnalysisPipeline(params: {
       summary.severityCounts.FATAL >
     0;
 
-  const category = categorizeIncident({
+  const baselineCategory = categorizeIncident({
     fileName,
-    rootCauseReport,
+    rootCauseReport: baselineReport,
     errorClusters,
     summary,
     logEntries: parsed.entries,
@@ -347,9 +582,9 @@ async function runFullAnalysisPipeline(params: {
     fileSizeBytes,
     status: hasFailures ? 'investigating' : 'resolved',
     createdAt: new Date().toISOString(),
-    category,
+    category: baselineCategory,
     knowledge: {
-      category,
+      category: baselineCategory,
       verifiedRootCause: null,
       verifiedBy: null,
       verifiedAt: null,
@@ -365,13 +600,73 @@ async function runFullAnalysisPipeline(params: {
     correlationChains,
     causalityGraph,
     redaction,
-    rootCauseReport,
+    rootCauseReport: baselineReport,
     logEntries: parsed.entries,
     chatMessages: [],
   };
 
-  const orgId = ownerId;
   saveInvestigation(record, ownerId, orgId);
+
+  let finalReport = baselineReport;
+  let aiFallbackUsed = false;
+  let notice: string | undefined;
+
+  if (!forceLocalMode && isGeminiConfigured() && !signal?.aborted) {
+    reportStage(
+      'root-cause',
+      'Identifying probable root causes',
+      'Analyzing structured evidence with Gemini AI (baseline already saved)'
+    );
+    const aiReport = await generateRootCauseAnalysis(
+      fileName,
+      parsed.entries,
+      summary,
+      errorClusters,
+      anomalies,
+      correlationChains,
+      { forceLocalMode: false, fallbackToLocalOnError: true, signal }
+    );
+    if (aiReport.mode === 'gemini') {
+      finalReport = aiReport;
+      record.rootCauseReport = finalReport;
+      const upgradedCategory = categorizeIncident({
+        fileName,
+        rootCauseReport: finalReport,
+        errorClusters,
+        summary,
+        logEntries: parsed.entries,
+      });
+      record.category = upgradedCategory;
+      if (record.knowledge) {
+        record.knowledge.category = upgradedCategory;
+      }
+      updateInvestigationReport(record, ownerId, orgId);
+    } else {
+      aiFallbackUsed = true;
+      notice =
+        aiReport.notice ??
+        'AI analysis was unavailable. Baseline investigation was preserved using the local rule engine.';
+      finalReport = aiReport;
+      record.rootCauseReport = finalReport;
+      updateInvestigationReport(record, ownerId, orgId);
+    }
+  } else {
+    reportStage(
+      'root-cause',
+      'Identifying probable root causes',
+      forceLocalMode
+        ? 'Completed using deterministic local rule engine'
+        : 'GEMINI_API_KEY not configured; saved with local rule engine'
+    );
+  }
+
+  reportStage(
+    'recommendations',
+    'Generating recommendations',
+    aiFallbackUsed
+      ? 'Saved with local rule engine fallback — no log data lost'
+      : 'Finalizing remediation guidance and historical matches'
+  );
 
   const candidates = listIncidentFingerprints(ownerId, orgId);
   const verifications = listMatchVerifications(ownerId, orgId);
@@ -382,11 +677,17 @@ async function runFullAnalysisPipeline(params: {
     { minScore: 25, limit: 8 }
   );
 
+  metrics.recordAnalysisDuration(performance.now() - pipelineStartedAt);
+
   return {
-    ...record,
-    similarIncidents,
-    reconstructedTimeline: reconstructIncidentTimeline(record.logEntries, record.anomalies),
-    serviceDependencyMap: buildServiceDependencyMap(record.logEntries),
+    investigation: {
+      ...record,
+      similarIncidents,
+      reconstructedTimeline: reconstructIncidentTimeline(record.logEntries, record.anomalies),
+      serviceDependencyMap: buildServiceDependencyMap(record.logEntries),
+    },
+    aiFallbackUsed,
+    ...(notice ? { notice } : {}),
   };
 }
 
@@ -441,14 +742,25 @@ function wantsNdjsonStream(req: Request): boolean {
   );
 }
 
+function wantsAsyncJob(req: Request): boolean {
+  return req.query.async === 'true';
+}
+
 async function handleStreamableAnalysis(
   req: Request,
   res: Response,
-  run: (onProgress?: ProgressCallback) => Promise<InvestigationRecord>
+  run: (onProgress?: ProgressCallback) => Promise<{
+    investigation: InvestigationRecord;
+    aiFallbackUsed: boolean;
+    notice?: string;
+  }>
 ) {
   if (!wantsNdjsonStream(req)) {
-    const record = await run();
-    res.status(201).json({ investigation: record });
+    const result = await run();
+    res.status(201).json({
+      investigation: result.investigation,
+      ...(result.aiFallbackUsed ? { aiFallbackUsed: true, notice: result.notice } : {}),
+    });
     return;
   }
 
@@ -462,10 +774,28 @@ async function handleStreamableAnalysis(
   };
 
   try {
-    const record = await run((stage, label, detail, percent) => {
-      sendEvent({ type: 'progress', stage, label, detail, percent });
+    const result = await run((stage, label, detail, percent, counters) => {
+      const stageIndex = Math.max(1, STAGE_ORDER.indexOf(stage) + 1);
+      sendEvent({
+        type: 'progress',
+        stage,
+        label,
+        detail,
+        percent,
+        stageIndex,
+        totalStages: STAGE_TOTAL,
+        ...counters,
+      });
     });
-    sendEvent({ type: 'complete', percent: 100, investigation: record });
+    sendEvent({
+      type: 'complete',
+      percent: 100,
+      stageIndex: STAGE_TOTAL,
+      totalStages: STAGE_TOTAL,
+      investigation: result.investigation,
+      aiFallbackUsed: result.aiFallbackUsed,
+      ...(result.notice ? { notice: result.notice } : {}),
+    });
     res.end();
   } catch (err) {
     const formatted = formatApiError(err);
@@ -480,6 +810,7 @@ async function startServer() {
 
   // Security headers (intentionally omits X-Frame-Options to permit preview iframe embedding)
   app.use((_req: Request, res: Response, next: NextFunction) => {
+    const start = performance.now();
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('X-DNS-Prefetch-Control', 'off');
@@ -488,8 +819,31 @@ async function startServer() {
       'camera=(), microphone=(), geolocation=(), payment=()'
     );
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.on('finish', () => {
+      const durationMs = performance.now() - start;
+      metrics.recordHttp(res.statusCode, durationMs);
+    });
+    const originalWriteHead = res.writeHead.bind(res);
+    res.writeHead = ((...args: Parameters<Response['writeHead']>) => {
+      if (!res.headersSent) {
+        res.setHeader('X-Response-Time', `${(performance.now() - start).toFixed(1)}ms`);
+      }
+      return originalWriteHead(...args);
+    }) as Response['writeHead'];
     next();
   });
+
+  // Sweep abandoned temp uploads on boot and every 30 minutes
+  ensureUploadTempDir();
+  sweepStaleTempUploads();
+  const tempSweepTimer = setInterval(() => {
+    sweepStaleTempUploads();
+  }, 30 * 60_000);
+  if (typeof tempSweepTimer.unref === 'function') {
+    tempSweepTimer.unref();
+  }
+
+  const jobQueue = new AnalysisJobQueue();
 
   // Enforce retention policy on boot and once every 12 hours
   if (DEFAULT_RETENTION_DAYS > 0) {
@@ -551,14 +905,116 @@ async function startServer() {
     next();
   });
 
-  app.get('/api/health', (_req: Request, res: Response) => {
+  app.get('/api/health/live', (_req: Request, res: Response) => {
     res.json({
       ok: true,
+      uptimeSeconds: metrics.snapshot().uptimeSeconds,
+    });
+  });
+
+  app.get('/api/health/ready', (_req: Request, res: Response) => {
+    const db = checkDatabaseHealth();
+    const jobs = jobQueue.stats();
+    const ready = db.ok && jobs.accepting;
+    res.status(ready ? 200 : 503).json({
+      ok: ready,
+      database: db,
+      jobs,
+    });
+  });
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    const db = checkDatabaseHealth();
+    const jobs = jobQueue.stats();
+    const ai = getAiResilienceStatus();
+    const snap = metrics.snapshot({
+      jobs,
+      aiCircuit: ai.circuitBreaker,
+      aiConcurrency: ai.concurrency,
+      db,
+    });
+    const status =
+      !db.ok || !jobs.accepting || ai.circuitBreaker.state === 'open' ? 'degraded' : 'ok';
+    res.status(db.ok ? 200 : 503).json({
+      ok: db.ok,
+      status,
       geminiConfigured: isGeminiConfigured(),
       maxUploadMb: 15,
       retentionDays: DEFAULT_RETENTION_DAYS,
       supportedExtensions: SUPPORTED_EXT_LIST,
+      uptimeSeconds: snap.uptimeSeconds,
+      memoryMb: snap.memoryMb,
+      database: db,
+      jobs,
+      ai,
     });
+  });
+
+  app.get('/api/metrics', (_req: Request, res: Response) => {
+    const db = checkDatabaseHealth();
+    const ai = getAiResilienceStatus();
+    res.json(
+      metrics.snapshot({
+        jobs: jobQueue.stats(),
+        aiCircuit: ai.circuitBreaker,
+        aiConcurrency: ai.concurrency,
+        db,
+      })
+    );
+  });
+
+  app.param('jobId', (_req: Request, res: Response, next: NextFunction, val: string) => {
+    if (!isValidUuid(val)) {
+      res.status(400).json({ error: 'Invalid job identifier.' });
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/jobs', (req: Request, res: Response) => {
+    const ownerId = getRequestSessionId(req);
+    const orgId = getRequestOrgId(req);
+    res.json({ jobs: jobQueue.listJobs(ownerId, orgId) });
+  });
+
+  app.get('/api/jobs/:jobId', (req: Request, res: Response) => {
+    const ownerId = getRequestSessionId(req);
+    const orgId = getRequestOrgId(req);
+    const job = jobQueue.getJob(String(req.params.jobId), ownerId, orgId);
+    if (!job) {
+      res.status(404).json({ error: 'Analysis job not found.' });
+      return;
+    }
+    const shouldInclude =
+      req.query.includeInvestigation !== 'false' &&
+      job.investigationId &&
+      (job.status === 'completed' || job.status === 'completed_with_fallback');
+    if (shouldInclude && job.investigationId) {
+      const record = getInvestigationById(job.investigationId, ownerId, orgId);
+      if (record) {
+        if (!record.causalityGraph) {
+          record.causalityGraph = buildCausalityGraph(
+            record.logEntries,
+            record.errorClusters,
+            record.correlationChains
+          );
+        }
+        res.json({ job, investigation: attachLiveIntelligence(record, ownerId, orgId) });
+        return;
+      }
+    }
+    res.json({ job });
+  });
+
+  app.delete('/api/jobs/:jobId', mutationLimiter, (req: Request, res: Response) => {
+    const ownerId = getRequestSessionId(req);
+    const orgId = getRequestOrgId(req);
+    const job = jobQueue.cancelJob(String(req.params.jobId), ownerId, orgId);
+    if (!job) {
+      res.status(404).json({ error: 'Analysis job not found.' });
+      return;
+    }
+    res.json({ ok: true, job });
   });
 
   app.get('/api/samples', (_req: Request, res: Response) => {
@@ -570,34 +1026,78 @@ async function startServer() {
     analysisLimiter,
     upload.single('file'),
     async (req: Request, res: Response) => {
+      const tempPath = req.file?.path;
+      let transferredToJob = false;
       try {
-        if (!req.file) {
+        if (!req.file || !tempPath) {
           res.status(400).json({ error: 'No log file was provided.' });
           return;
         }
         const safeName = sanitizeFileName(req.file.originalname);
-        const rawBuffer = validateLogBuffer(req.file.buffer, safeName);
+        await validateLogFileStream(tempPath, safeName);
         const forceLocalMode = req.body?.mode === 'local';
         const fileSizeBytes = req.file.size;
+        const ownerId = getRequestSessionId(req);
+        const orgId = getRequestOrgId(req);
+
+        if (wantsAsyncJob(req)) {
+          const job = jobQueue.enqueue({
+            ownerId,
+            orgId,
+            kind: 'analyze',
+            sourceName: safeName,
+            totalBytes: fileSizeBytes,
+            runner: async (reporter) => {
+              const result = await runFullAnalysisPipeline({
+                filePath: tempPath,
+                fileName: safeName,
+                fileSizeBytes,
+                ownerId,
+                orgId,
+                forceLocalMode,
+                reporter,
+              });
+              return {
+                investigationId: result.investigation.id,
+                aiFallbackUsed: result.aiFallbackUsed,
+                notice: result.notice,
+              };
+            },
+            cleanup: () => safeUnlink(tempPath),
+          });
+          transferredToJob = true;
+          res.status(202).json({ jobId: job.id, job });
+          return;
+        }
 
         await handleStreamableAnalysis(req, res, (onProgress) =>
           runFullAnalysisPipeline({
-            rawBuffer,
+            filePath: tempPath,
             fileName: safeName,
             fileSizeBytes,
-            ownerId: getRequestSessionId(req),
+            ownerId,
+            orgId,
             forceLocalMode,
             onProgress,
           })
         );
       } catch (err) {
+        if (err instanceof JobQueueFullError) {
+          res.setHeader('Retry-After', '5');
+          res.status(503).json({ error: err.message });
+          return;
+        }
         const formatted = formatApiError(err);
         res.status(formatted.status).json({ error: formatted.message });
+      } finally {
+        if (!transferredToJob) {
+          await safeUnlink(tempPath);
+        }
       }
     }
   );
 
-  app.post('/api/analyze/paste', async (req: Request, res: Response) => {
+  app.post('/api/analyze/paste', analysisLimiter, async (req: Request, res: Response) => {
     try {
       const content = typeof req.body?.content === 'string' ? req.body.content : '';
       const rawName =
@@ -620,18 +1120,54 @@ async function startServer() {
       const ext = path.extname(rawName).toLowerCase();
       const safeName = ALLOWED_EXTENSIONS.has(ext) ? rawName : `${rawName}.log`;
       validateLogBuffer(buf, safeName);
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+
+      if (wantsAsyncJob(req)) {
+        const job = jobQueue.enqueue({
+          ownerId,
+          orgId,
+          kind: 'analyze',
+          sourceName: safeName,
+          totalBytes: buf.byteLength,
+          runner: async (reporter) => {
+            const result = await runFullAnalysisPipeline({
+              rawBuffer: buf,
+              fileName: safeName,
+              fileSizeBytes: buf.byteLength,
+              ownerId,
+              orgId,
+              forceLocalMode,
+              reporter,
+            });
+            return {
+              investigationId: result.investigation.id,
+              aiFallbackUsed: result.aiFallbackUsed,
+              notice: result.notice,
+            };
+          },
+        });
+        res.status(202).json({ jobId: job.id, job });
+        return;
+      }
 
       await handleStreamableAnalysis(req, res, (onProgress) =>
         runFullAnalysisPipeline({
           rawBuffer: buf,
           fileName: safeName,
           fileSizeBytes: buf.byteLength,
-          ownerId: getRequestSessionId(req),
+          ownerId,
+          orgId,
           forceLocalMode,
           onProgress,
         })
       );
     } catch (err) {
+      if (err instanceof JobQueueFullError) {
+        res.setHeader('Retry-After', '5');
+        res.status(503).json({ error: err.message });
+        return;
+      }
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
     }
@@ -645,18 +1181,55 @@ async function startServer() {
         return;
       }
       const forceLocalMode = req.body?.mode === 'local';
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const buf = Buffer.from(sample.content, 'utf8');
+
+      if (wantsAsyncJob(req)) {
+        const job = jobQueue.enqueue({
+          ownerId,
+          orgId,
+          kind: 'analyze',
+          sourceName: sample.meta.fileName,
+          totalBytes: sample.sizeBytes,
+          runner: async (reporter) => {
+            const result = await runFullAnalysisPipeline({
+              rawBuffer: buf,
+              fileName: sample.meta.fileName,
+              fileSizeBytes: sample.sizeBytes,
+              ownerId,
+              orgId,
+              forceLocalMode,
+              reporter,
+            });
+            return {
+              investigationId: result.investigation.id,
+              aiFallbackUsed: result.aiFallbackUsed,
+              notice: result.notice,
+            };
+          },
+        });
+        res.status(202).json({ jobId: job.id, job });
+        return;
+      }
 
       await handleStreamableAnalysis(req, res, (onProgress) =>
         runFullAnalysisPipeline({
-          rawBuffer: Buffer.from(sample.content, 'utf8'),
+          rawBuffer: buf,
           fileName: sample.meta.fileName,
           fileSizeBytes: sample.sizeBytes,
-          ownerId: getRequestSessionId(req),
+          ownerId,
+          orgId,
           forceLocalMode,
           onProgress,
         })
       );
     } catch (err) {
+      if (err instanceof JobQueueFullError) {
+        res.setHeader('Retry-After', '5');
+        res.status(503).json({ error: err.message });
+        return;
+      }
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
     }
@@ -1021,6 +1594,49 @@ async function startServer() {
         return;
       }
       const forceLocalMode = req.body?.mode === 'local';
+
+      if (wantsAsyncJob(req)) {
+        const job = jobQueue.enqueue({
+          ownerId,
+          orgId,
+          kind: 'reanalyze',
+          sourceName: record.fileName,
+          totalBytes: record.fileSizeBytes,
+          runner: async (reporter) => {
+            reporter.stage(
+              'root-cause',
+              'Re-analyzing root causes',
+              forceLocalMode || !isGeminiConfigured()
+                ? 'Running deterministic local rule engine'
+                : 'Synthesizing evidence with Gemini AI'
+            );
+            const updatedReport = await generateRootCauseAnalysis(
+              record.fileName,
+              record.logEntries,
+              record.summary,
+              record.errorClusters,
+              record.anomalies,
+              record.correlationChains,
+              { forceLocalMode, fallbackToLocalOnError: true, signal: reporter.signal }
+            );
+            const updated: InvestigationRecord = {
+              ...record,
+              rootCauseReport: updatedReport,
+            };
+            updateInvestigationReport(updated, ownerId, orgId);
+            const aiFallbackUsed =
+              !forceLocalMode && isGeminiConfigured() && updatedReport.mode !== 'gemini';
+            return {
+              investigationId: record.id,
+              aiFallbackUsed,
+              notice: aiFallbackUsed ? updatedReport.notice : undefined,
+            };
+          },
+        });
+        res.status(202).json({ jobId: job.id, job });
+        return;
+      }
+
       const updatedReport = await generateRootCauseAnalysis(
         record.fileName,
         record.logEntries,
@@ -1028,7 +1644,7 @@ async function startServer() {
         record.errorClusters,
         record.anomalies,
         record.correlationChains,
-        { forceLocalMode }
+        { forceLocalMode, fallbackToLocalOnError: true }
       );
 
       const updated: InvestigationRecord = {
@@ -1036,8 +1652,18 @@ async function startServer() {
         rootCauseReport: updatedReport,
       };
       updateInvestigationReport(updated, ownerId, orgId);
-      res.json({ investigation: attachLiveIntelligence(updated, ownerId, orgId) });
+      const aiFallbackUsed =
+        !forceLocalMode && isGeminiConfigured() && updatedReport.mode !== 'gemini';
+      res.json({
+        investigation: attachLiveIntelligence(updated, ownerId, orgId),
+        ...(aiFallbackUsed ? { aiFallbackUsed: true, notice: updatedReport.notice } : {}),
+      });
     } catch (err) {
+      if (err instanceof JobQueueFullError) {
+        res.setHeader('Retry-After', '5');
+        res.status(503).json({ error: err.message });
+        return;
+      }
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
     }
@@ -1262,6 +1888,9 @@ async function startServer() {
   });
 
   const httpServer = http.createServer(app);
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.requestTimeout = 120_000;
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
@@ -1293,6 +1922,32 @@ async function startServer() {
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`LogSense AI server running on http://0.0.0.0:${PORT}`);
   });
+
+  let shuttingDown = false;
+  const gracefulShutdown = (signalName: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[LogSense] Received ${signalName}, draining active jobs and closing...`);
+    clearInterval(tempSweepTimer);
+    httpServer.close(() => {
+      // Connections closed
+    });
+    void (async () => {
+      try {
+        await jobQueue.drain(10_000);
+        jobQueue.dispose();
+        metrics.stop();
+        closeDatabase();
+      } finally {
+        process.exit(0);
+      }
+    })();
+    const forceExit = setTimeout(() => process.exit(1), 15_000);
+    if (typeof forceExit.unref === 'function') forceExit.unref();
+  };
+
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
 startServer();

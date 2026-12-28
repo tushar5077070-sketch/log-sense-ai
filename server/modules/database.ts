@@ -21,6 +21,40 @@ import {
 import { redactText } from './secretRedactor.ts';
 
 const MAX_STORED_ENTRIES = 5000;
+const RECORD_CACHE_MAX = 16;
+const recordCache = new Map<string, InvestigationRecord>();
+
+function cacheKey(ownerId: string, orgId: string, id: string): string {
+  return `${ownerId}::${orgId}::${id}`;
+}
+
+function setCachedRecord(ownerId: string, orgId: string, record: InvestigationRecord): void {
+  const key = cacheKey(ownerId, orgId, record.id);
+  if (recordCache.has(key)) recordCache.delete(key);
+  recordCache.set(key, record);
+  if (recordCache.size > RECORD_CACHE_MAX) {
+    const oldest = recordCache.keys().next().value;
+    if (oldest !== undefined) recordCache.delete(oldest);
+  }
+}
+
+function invalidateCachedRecord(id: string): void {
+  const suffix = `::${id}`;
+  for (const key of Array.from(recordCache.keys())) {
+    if (key.endsWith(suffix)) recordCache.delete(key);
+  }
+}
+
+function clearCachedRecordsForScope(ownerId: string, orgId: string): void {
+  const prefix = `${ownerId}::${orgId}::`;
+  for (const key of Array.from(recordCache.keys())) {
+    if (key.startsWith(prefix)) recordCache.delete(key);
+  }
+}
+
+function cloneRecord(rec: InvestigationRecord): InvestigationRecord {
+  return structuredClone(rec);
+}
 
 /**
  * Retains all important failure entries (FATAL, CRITICAL, ERROR, WARNING, UNKNOWN)
@@ -111,6 +145,11 @@ function getDb(): DatabaseSync {
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec('PRAGMA secure_delete = ON;');
+  db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec('PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA temp_store = MEMORY;');
+  db.exec('PRAGMA cache_size = -64000;');
+  db.exec('PRAGMA mmap_size = 134217728;');
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS investigations (
@@ -186,6 +225,55 @@ function getDb(): DatabaseSync {
   if (!hasCol('resolved_at')) {
     db.exec(`ALTER TABLE investigations ADD COLUMN resolved_at TEXT;`);
   }
+  if (!hasCol('services_json')) {
+    db.exec(`ALTER TABLE investigations ADD COLUMN services_json TEXT;`);
+  }
+  if (!hasCol('fingerprint_json')) {
+    db.exec(`ALTER TABLE investigations ADD COLUMN fingerprint_json TEXT;`);
+  }
+
+  // One-time backfill of lightweight list/fingerprint columns for legacy rows
+  const legacyRows = db
+    .prepare(
+      `SELECT id, status, category, verified_root_cause, approved_resolution, resolved_at, payload_json
+       FROM investigations
+       WHERE services_json IS NULL OR fingerprint_json IS NULL
+       LIMIT 200`
+    )
+    .all() as Array<{
+    id: string;
+    status: InvestigationStatus | null;
+    category: IncidentCategory | null;
+    verified_root_cause: string | null;
+    approved_resolution: string | null;
+    resolved_at: string | null;
+    payload_json: string;
+  }>;
+  if (legacyRows.length > 0) {
+    const backfillStmt = db.prepare(
+      `UPDATE investigations SET services_json = ?, fingerprint_json = ? WHERE id = ?`
+    );
+    for (const row of legacyRows) {
+      try {
+        const rec = JSON.parse(row.payload_json) as InvestigationRecord;
+        rec.status = row.status ?? rec.status ?? 'investigating';
+        const services = (rec.summary?.services ?? [])
+          .map((s) => s.name)
+          .filter((s) => s && s !== 'unknown')
+          .slice(0, 8);
+        const fp = extractFingerprintSource(rec, {
+          category:
+            row.category && row.category !== 'Uncategorized' ? row.category : undefined,
+          verifiedRootCause: row.verified_root_cause ?? null,
+          approvedResolution: row.approved_resolution ?? null,
+          resolvedAt: row.resolved_at ?? null,
+        });
+        backfillStmt.run(JSON.stringify(services), JSON.stringify(fp), row.id);
+      } catch {
+        backfillStmt.run('[]', '{}', row.id);
+      }
+    }
+  }
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS incident_match_verifications (
@@ -220,6 +308,49 @@ function getDb(): DatabaseSync {
 
   dbInstance = db;
   return db;
+}
+
+/**
+ * Checks SQLite connectivity and reports lightweight operational statistics.
+ */
+export function checkDatabaseHealth(): {
+  ok: boolean;
+  latencyMs: number;
+  investigationCount?: number;
+  cacheEntries: number;
+  error?: string;
+} {
+  const started = performance.now();
+  try {
+    const db = getDb();
+    db.prepare('SELECT 1 AS ok').get();
+    const row = db.prepare('SELECT COUNT(*) AS c FROM investigations').get() as { c: number };
+    return {
+      ok: true,
+      latencyMs: Number((performance.now() - started).toFixed(2)),
+      investigationCount: Number(row?.c ?? 0),
+      cacheEntries: recordCache.size,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Number((performance.now() - started).toFixed(2)),
+      cacheEntries: recordCache.size,
+      error: err instanceof Error ? err.message : 'Database check failed',
+    };
+  }
+}
+
+export function closeDatabase(): void {
+  recordCache.clear();
+  if (dbInstance) {
+    try {
+      dbInstance.close();
+    } catch {
+      // ignore
+    }
+    dbInstance = null;
+  }
 }
 
 /**
@@ -262,6 +393,17 @@ export function saveInvestigation(
     chatMessages: [],
   };
 
+  const services = (record.summary?.services ?? [])
+    .map((s) => s.name)
+    .filter((s) => s && s !== 'unknown')
+    .slice(0, 8);
+  const fingerprint = extractFingerprintSource(compactRecord, {
+    category,
+    verifiedRootCause: compactRecord.knowledge?.verifiedRootCause ?? null,
+    approvedResolution: compactRecord.knowledge?.approvedResolution ?? null,
+    resolvedAt,
+  });
+
   const stmt = db.prepare(`
     INSERT INTO investigations (
       id, owner_id, org_id, file_name, file_format, file_size_bytes, status, created_at,
@@ -269,8 +411,8 @@ export function saveInvestigation(
       analysis_mode, probable_root_cause, confidence_level,
       category, verified_root_cause, verified_by, verified_at,
       approved_resolution, resolution_approved_by, resolution_approved_at, resolved_at,
-      payload_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      services_json, fingerprint_json, payload_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       file_name = excluded.file_name,
       file_format = excluded.file_format,
@@ -291,6 +433,8 @@ export function saveInvestigation(
       resolution_approved_by = COALESCE(excluded.resolution_approved_by, investigations.resolution_approved_by),
       resolution_approved_at = COALESCE(excluded.resolution_approved_at, investigations.resolution_approved_at),
       resolved_at = COALESCE(excluded.resolved_at, investigations.resolved_at),
+      services_json = excluded.services_json,
+      fingerprint_json = excluded.fingerprint_json,
       payload_json = excluded.payload_json
     WHERE investigations.owner_id = excluded.owner_id AND investigations.org_id = excluded.org_id
   `);
@@ -300,32 +444,46 @@ export function saveInvestigation(
     record.summary.severityCounts.CRITICAL + record.summary.severityCounts.FATAL;
   const warningCount = record.summary.severityCounts.WARNING;
 
-  stmt.run(
-    record.id,
-    ownerId,
-    orgId,
-    record.fileName,
-    record.fileFormat,
-    record.fileSizeBytes,
-    compactRecord.status,
-    record.createdAt,
-    record.summary.totalEntries,
-    errorCount,
-    criticalCount,
-    warningCount,
-    record.rootCauseReport.mode,
-    record.rootCauseReport.probableRootCause,
-    record.rootCauseReport.confidence.level,
-    category,
-    compactRecord.knowledge?.verifiedRootCause ?? null,
-    compactRecord.knowledge?.verifiedBy ?? null,
-    compactRecord.knowledge?.verifiedAt ?? null,
-    compactRecord.knowledge?.approvedResolution ?? null,
-    compactRecord.knowledge?.resolutionApprovedBy ?? null,
-    compactRecord.knowledge?.resolutionApprovedAt ?? null,
-    resolvedAt,
-    JSON.stringify(compactRecord)
-  );
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    stmt.run(
+      record.id,
+      ownerId,
+      orgId,
+      record.fileName,
+      record.fileFormat,
+      record.fileSizeBytes,
+      compactRecord.status,
+      record.createdAt,
+      record.summary.totalEntries,
+      errorCount,
+      criticalCount,
+      warningCount,
+      record.rootCauseReport.mode,
+      record.rootCauseReport.probableRootCause,
+      record.rootCauseReport.confidence.level,
+      category,
+      compactRecord.knowledge?.verifiedRootCause ?? null,
+      compactRecord.knowledge?.verifiedBy ?? null,
+      compactRecord.knowledge?.verifiedAt ?? null,
+      compactRecord.knowledge?.approvedResolution ?? null,
+      compactRecord.knowledge?.resolutionApprovedBy ?? null,
+      compactRecord.knowledge?.resolutionApprovedAt ?? null,
+      resolvedAt,
+      JSON.stringify(services),
+      JSON.stringify(fingerprint),
+      JSON.stringify(compactRecord)
+    );
+    db.exec('COMMIT;');
+    invalidateCachedRecord(record.id);
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK;');
+    } catch {
+      // ignore rollback failure
+    }
+    throw err;
+  }
 }
 
 /**
@@ -341,7 +499,7 @@ export function listInvestigations(
       id, file_name, file_format, file_size_bytes, status, created_at,
       total_entries, error_count, critical_count, warning_count,
       analysis_mode, probable_root_cause, confidence_level,
-      category, verified_root_cause, approved_resolution, resolved_at, payload_json
+      category, verified_root_cause, approved_resolution, resolved_at, services_json
     FROM investigations
     WHERE owner_id = ? AND org_id = ?
     ORDER BY created_at DESC
@@ -366,29 +524,20 @@ export function listInvestigations(
     verified_root_cause: string | null;
     approved_resolution: string | null;
     resolved_at: string | null;
-    payload_json: string;
+    services_json: string | null;
   }>;
 
   return rows.map((r) => {
     let services: string[] = [];
-    let resolvedCategory: IncidentCategory = r.category ?? 'Uncategorized';
-    try {
-      const parsed = JSON.parse(r.payload_json) as Partial<InvestigationRecord>;
-      services = (parsed.summary?.services ?? [])
-        .map((s) => s.name)
-        .filter((s) => s && s !== 'unknown')
-        .slice(0, 8);
-      if ((!r.category || r.category === 'Uncategorized') && parsed.rootCauseReport) {
-        resolvedCategory = categorizeIncident({
-          fileName: r.file_name,
-          rootCauseReport: parsed.rootCauseReport,
-          errorClusters: parsed.errorClusters ?? [],
-          summary: parsed.summary as InvestigationRecord['summary'],
-          logEntries: parsed.logEntries ?? [],
-        });
+    if (r.services_json) {
+      try {
+        const parsed = JSON.parse(r.services_json);
+        if (Array.isArray(parsed)) {
+          services = parsed.filter((s): s is string => typeof s === 'string').slice(0, 8);
+        }
+      } catch {
+        services = [];
       }
-    } catch {
-      services = [];
     }
     return {
       id: r.id,
@@ -404,7 +553,7 @@ export function listInvestigations(
       analysisMode: r.analysis_mode,
       probableRootCause: r.probable_root_cause,
       confidenceLevel: r.confidence_level,
-      category: resolvedCategory,
+      category: r.category ?? 'Uncategorized',
       verifiedRootCause: r.verified_root_cause ?? null,
       approvedResolution: r.approved_resolution ?? null,
       resolvedAt: r.resolved_at ?? null,
@@ -429,6 +578,15 @@ export function getInvestigationById(
   ownerId: string,
   orgId: string = ownerId
 ): InvestigationRecord | null {
+  const key = cacheKey(ownerId, orgId, id);
+  const cached = recordCache.get(key);
+  if (cached) {
+    // Refresh LRU position
+    recordCache.delete(key);
+    recordCache.set(key, cached);
+    return cloneRecord(cached);
+  }
+
   const db = getDb();
   const stmt = db.prepare(`
     SELECT
@@ -512,7 +670,8 @@ export function getInvestigationById(
     };
   });
 
-  return parsed;
+  setCachedRecord(ownerId, orgId, parsed);
+  return cloneRecord(parsed);
 }
 
 /**
@@ -613,37 +772,36 @@ export function listIncidentFingerprints(
   const rows = db
     .prepare(`
       SELECT
-        status, category, verified_root_cause, approved_resolution, resolved_at, payload_json
+        id, status, category, verified_root_cause, approved_resolution, resolved_at, fingerprint_json
       FROM investigations
       WHERE owner_id = ? AND org_id = ?
       ORDER BY created_at DESC
       LIMIT 150
     `)
     .all(ownerId, orgId) as Array<{
+    id: string;
     status: InvestigationStatus | null;
     category: IncidentCategory | null;
     verified_root_cause: string | null;
     approved_resolution: string | null;
     resolved_at: string | null;
-    payload_json: string;
+    fingerprint_json: string | null;
   }>;
 
   const out: IncidentFingerprintSource[] = [];
   for (const row of rows) {
+    if (!row.fingerprint_json) continue;
     try {
-      const rec = JSON.parse(row.payload_json) as InvestigationRecord;
-      rec.status = row.status ?? rec.status ?? 'investigating';
-      out.push(
-        extractFingerprintSource(rec, {
-          category:
-            row.category && row.category !== 'Uncategorized'
-              ? row.category
-              : undefined,
-          verifiedRootCause: row.verified_root_cause ?? null,
-          approvedResolution: row.approved_resolution ?? null,
-          resolvedAt: row.resolved_at ?? null,
-        })
-      );
+      const fp = JSON.parse(row.fingerprint_json) as IncidentFingerprintSource;
+      if (!fp || !fp.id) continue;
+      fp.status = row.status ?? fp.status ?? 'investigating';
+      if (row.category && row.category !== 'Uncategorized') {
+        fp.category = row.category;
+      }
+      fp.verifiedRootCause = row.verified_root_cause ?? null;
+      fp.approvedResolution = row.approved_resolution ?? null;
+      fp.resolvedAt = row.resolved_at ?? null;
+      out.push(fp);
     } catch {
       // Skip unreadable snapshot
     }
@@ -863,6 +1021,7 @@ export function updateInvestigationKnowledge(
     ownerId,
     orgId
   );
+  invalidateCachedRecord(id);
 
   return {
     ...existing,
@@ -927,6 +1086,7 @@ export function updateInvestigationStatus(
     chatMessages: [],
   };
   stmt.run(status, resolvedAt, JSON.stringify(compact), id, ownerId, orgId);
+  invalidateCachedRecord(id);
   return updated;
 }
 
@@ -968,6 +1128,7 @@ export function saveChatMessage(
     JSON.stringify(meta),
     msg.createdAt
   );
+  invalidateCachedRecord(investigationId);
   return true;
 }
 
@@ -986,6 +1147,7 @@ export function clearChatMessages(
   if (!ownership) return false;
 
   db.prepare(`DELETE FROM chat_messages WHERE investigation_id = ?`).run(investigationId);
+  invalidateCachedRecord(investigationId);
   return true;
 }
 
@@ -1013,6 +1175,7 @@ export function deleteInvestigation(
     `DELETE FROM investigations WHERE id = ? AND owner_id = ? AND org_id = ?`
   );
   const res = stmt.run(id, ownerId, orgId);
+  invalidateCachedRecord(id);
   return Number(res.changes ?? 0) > 0;
 }
 
@@ -1028,6 +1191,7 @@ export function deleteAllInvestigations(
   const res = db
     .prepare(`DELETE FROM investigations WHERE owner_id = ? AND org_id = ?`)
     .run(ownerId, orgId);
+  clearCachedRecordsForScope(ownerId, orgId);
   return Number(res.changes ?? 0);
 }
 
@@ -1042,5 +1206,6 @@ export function purgeExpiredInvestigations(maxAgeDays: number): number {
   const res = db
     .prepare(`DELETE FROM investigations WHERE created_at < ?`)
     .run(cutoffIso);
+  if (Number(res.changes ?? 0) > 0) recordCache.clear();
   return Number(res.changes ?? 0);
 }

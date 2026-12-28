@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   BrainCircuit,
@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AnalysisJobPublic,
   AnalysisProgressEvent,
   AnalysisStageId,
   HistoricalAnalytics,
@@ -233,6 +234,8 @@ export default function App() {
 
   const [analyzing, setAnalyzing] = useState(false);
   const [progress, setProgress] = useState<PipelineProgressState | null>(null);
+  const activeJobIdRef = useRef<string | null>(null);
+  const pollCancelledRef = useRef(false);
   const [reanalyzing, setReanalyzing] = useState(false);
   const [chatSending, setChatSending] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
@@ -334,10 +337,92 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pushToast]);
 
+  useEffect(() => {
+    return () => {
+      pollCancelledRef.current = true;
+    };
+  }, []);
+
+  const jobToProgressState = (job: AnalysisJobPublic): PipelineProgressState => {
+    const ordered: AnalysisStageId[] = [
+      'reading',
+      'parsing',
+      'patterns',
+      'correlating',
+      'root-cause',
+      'recommendations',
+    ];
+    const completedStages: AnalysisStageId[] = ordered.filter((stageId) => {
+      if (job.progress.stageDurationsMs[stageId] !== undefined) return true;
+      const idx = ordered.indexOf(stageId) + 1;
+      return job.status === 'completed' || job.status === 'completed_with_fallback'
+        ? true
+        : job.progress.stage !== 'queued' && idx < job.progress.stageIndex;
+    });
+    return {
+      jobId: job.id,
+      status: job.status,
+      queuePosition: job.queuePosition,
+      activeStage: job.progress.stage,
+      completedStages,
+      stageIndex: job.progress.stageIndex,
+      totalStages: job.progress.totalStages,
+      detail: job.progress.detail,
+      sourceName: job.sourceName,
+      linesProcessed: job.progress.linesProcessed,
+      entriesParsed: job.progress.entriesParsed,
+      bytesProcessed: job.progress.bytesProcessed,
+      totalBytes: job.progress.totalBytes,
+      stageDurationsMs: job.progress.stageDurationsMs,
+      elapsedMs: job.elapsedMs,
+    };
+  };
+
+  const pollJobUntilDone = async (
+    jobId: string,
+    onUpdate?: (job: AnalysisJobPublic) => void
+  ): Promise<{
+    job: AnalysisJobPublic;
+    investigation?: InvestigationRecord;
+  }> => {
+    let attempt = 0;
+    while (!pollCancelledRef.current) {
+      const delayMs = attempt < 4 ? 300 : 650;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      if (pollCancelledRef.current) break;
+      attempt += 1;
+
+      const res = await fetch(`/api/jobs/${jobId}`);
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errJson.error ?? 'Failed to read analysis job status.');
+      }
+      const data = (await res.json()) as {
+        job: AnalysisJobPublic;
+        investigation?: InvestigationRecord;
+      };
+      onUpdate?.(data.job);
+
+      if (
+        data.job.status === 'completed' ||
+        data.job.status === 'completed_with_fallback' ||
+        data.job.status === 'failed' ||
+        data.job.status === 'cancelled'
+      ) {
+        return data;
+      }
+    }
+    throw new Error('Polling interrupted.');
+  };
+
   const consumeAnalysisStream = async (
     response: Response,
     sourceName: string
-  ): Promise<InvestigationRecord> => {
+  ): Promise<{
+    investigation: InvestigationRecord;
+    aiFallbackUsed: boolean;
+    notice?: string;
+  }> => {
     if (!response.ok) {
       const errJson = (await response.json().catch(() => ({}))) as { error?: string };
       throw new Error(errJson.error ?? 'Log analysis request failed.');
@@ -346,11 +431,42 @@ export default function App() {
     const contentType = response.headers.get('content-type') ?? '';
     if (!contentType.includes('application/x-ndjson') || !response.body) {
       const data = (await response.json()) as {
+        jobId?: string;
+        job?: AnalysisJobPublic;
         investigation?: InvestigationRecord;
+        aiFallbackUsed?: boolean;
+        notice?: string;
         error?: string;
       };
+
+      if (data.jobId && data.job) {
+        activeJobIdRef.current = data.jobId;
+        setProgress(jobToProgressState(data.job));
+        const finalData = await pollJobUntilDone(data.jobId, (job) => {
+          setProgress(jobToProgressState(job));
+        });
+        if (finalData.job.status === 'cancelled') {
+          throw new Error('Analysis cancelled.');
+        }
+        if (finalData.job.status === 'failed') {
+          throw new Error(finalData.job.error ?? 'Analysis job failed.');
+        }
+        if (!finalData.investigation) {
+          throw new Error('Completed job did not return an investigation.');
+        }
+        return {
+          investigation: finalData.investigation,
+          aiFallbackUsed: finalData.job.aiFallbackUsed,
+          notice: finalData.job.notice,
+        };
+      }
+
       if (!data.investigation) throw new Error(data.error ?? 'No investigation returned.');
-      return data.investigation;
+      return {
+        investigation: data.investigation,
+        aiFallbackUsed: Boolean(data.aiFallbackUsed),
+        notice: data.notice,
+      };
     }
 
     const reader = response.body.getReader();
@@ -359,6 +475,8 @@ export default function App() {
     const completedStages: AnalysisStageId[] = [];
     let currentStage: AnalysisStageId = 'reading';
     let finalInvestigation: InvestigationRecord | null = null;
+    let aiFallbackUsed = false;
+    let notice: string | undefined;
 
     const processLine = (line: string) => {
       if (!line.trim()) return;
@@ -369,15 +487,24 @@ export default function App() {
         }
         currentStage = evt.stage;
         setProgress({
+          status: 'running',
           activeStage: evt.stage,
           completedStages: [...completedStages],
+          stageIndex: evt.stageIndex ?? 1,
+          totalStages: evt.totalStages ?? 6,
           detail: evt.detail ?? evt.label ?? 'Processing...',
-          percent: evt.percent ?? 15,
           sourceName,
+          linesProcessed: evt.linesProcessed,
+          entriesParsed: evt.entriesParsed,
+          bytesProcessed: evt.bytesProcessed,
+          totalBytes: evt.totalBytes,
         });
       } else if (evt.type === 'complete' && evt.investigation) {
         finalInvestigation = evt.investigation;
+        aiFallbackUsed = Boolean(evt.aiFallbackUsed);
+        notice = evt.notice;
         setProgress({
+          status: aiFallbackUsed ? 'completed_with_fallback' : 'completed',
           activeStage: 'recommendations',
           completedStages: [
             'reading',
@@ -387,8 +514,9 @@ export default function App() {
             'root-cause',
             'recommendations',
           ],
+          stageIndex: 6,
+          totalStages: 6,
           detail: 'Investigation complete',
-          percent: 100,
           sourceName,
         });
       } else if (evt.type === 'error') {
@@ -407,7 +535,6 @@ export default function App() {
       }
     }
 
-    // Flush any trailing chunk without a terminating newline
     buffer += decoder.decode();
     if (buffer.trim()) {
       processLine(buffer);
@@ -416,25 +543,43 @@ export default function App() {
     if (!finalInvestigation) {
       throw new Error('Analysis stream terminated before returning an investigation.');
     }
-    return finalInvestigation;
+    return { investigation: finalInvestigation, aiFallbackUsed, notice };
   };
 
-  const runStreamingAnalysis = async (
+  const handleCancelAnalysis = useCallback(async () => {
+    const jobId = activeJobIdRef.current;
+    if (!jobId) return;
+    try {
+      const res = await fetch(`/api/jobs/${jobId}`, { method: 'DELETE' });
+      if (res.ok) {
+        pushToast('info', 'Cancellation requested', 'Stopping analysis job...');
+      }
+    } catch {
+      // Ignore cancel network failure
+    }
+  }, [pushToast]);
+
+  const runAsyncAnalysis = async (
     sourceName: string,
     fetcher: () => Promise<Response>
   ) => {
+    pollCancelledRef.current = false;
+    activeJobIdRef.current = null;
     setAnalyzing(true);
     setProgress({
-      activeStage: 'reading',
+      status: 'queued',
+      activeStage: 'queued',
       completedStages: [],
+      stageIndex: 0,
+      totalStages: 6,
       detail: 'Uploading and validating log stream...',
-      percent: 8,
       sourceName,
     });
 
     try {
       const res = await fetcher();
-      const record = await consumeAnalysisStream(res, sourceName);
+      const result = await consumeAnalysisStream(res, sourceName);
+      const record = result.investigation;
       setActiveInvestigation(record);
       setSelectedEventLine(record.summary.firstFailure?.lineNumber ?? null);
       setHighlightedLine(null);
@@ -443,15 +588,29 @@ export default function App() {
       setChatError(null);
       setActiveNav('incidents');
       await refreshHistory();
-      pushToast(
-        'success',
-        'Investigation ready',
-        `${record.fileName} · ${record.summary.totalEntries} entries analyzed`
-      );
+      if (result.aiFallbackUsed) {
+        pushToast(
+          'info',
+          'Saved with local rule engine',
+          result.notice ??
+            'AI analysis was temporarily unavailable. Your log data was preserved.'
+        );
+      } else {
+        pushToast(
+          'success',
+          'Investigation ready',
+          `${record.fileName} · ${record.summary.totalEntries} entries analyzed`
+        );
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Analysis failed.';
-      pushToast('error', 'Analysis failed', msg);
+      if (/cancel/i.test(msg)) {
+        pushToast('info', 'Analysis cancelled', `${sourceName} was stopped.`);
+      } else {
+        pushToast('error', 'Analysis failed', msg);
+      }
     } finally {
+      activeJobIdRef.current = null;
       setAnalyzing(false);
       setProgress(null);
     }
@@ -461,8 +620,8 @@ export default function App() {
     const formData = new FormData();
     formData.append('file', file);
     formData.append('mode', mode);
-    void runStreamingAnalysis(file.name, () =>
-      fetch('/api/analyze/upload?stream=true', {
+    void runAsyncAnalysis(file.name, () =>
+      fetch('/api/analyze/upload?async=true', {
         method: 'POST',
         body: formData,
       })
@@ -474,8 +633,8 @@ export default function App() {
     content: string,
     mode: 'auto' | 'local'
   ) => {
-    void runStreamingAnalysis(fileName, () =>
-      fetch('/api/analyze/paste?stream=true', {
+    void runAsyncAnalysis(fileName, () =>
+      fetch('/api/analyze/paste?async=true', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ fileName, content, mode }),
@@ -489,8 +648,8 @@ export default function App() {
   ) => {
     const sampleMeta = samples.find((s) => s.id === sampleId);
     const label = sampleMeta?.fileName ?? sampleId;
-    void runStreamingAnalysis(label, () =>
-      fetch(`/api/analyze/sample/${sampleId}?stream=true`, {
+    void runAsyncAnalysis(label, () =>
+      fetch(`/api/analyze/sample/${sampleId}?async=true`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode }),
@@ -501,28 +660,62 @@ export default function App() {
   const handleReanalyze = async (mode: 'auto' | 'local') => {
     if (!activeInvestigation) return;
     setReanalyzing(true);
+    pollCancelledRef.current = false;
     try {
-      const res = await fetch(`/api/investigations/${activeInvestigation.id}/reanalyze`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode }),
-      });
+      const res = await fetch(
+        `/api/investigations/${activeInvestigation.id}/reanalyze?async=true`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode }),
+        }
+      );
       const data = (await res.json()) as {
+        jobId?: string;
+        job?: AnalysisJobPublic;
         investigation?: InvestigationRecord;
+        aiFallbackUsed?: boolean;
+        notice?: string;
         error?: string;
       };
-      if (!res.ok || !data.investigation) {
+      if (!res.ok) {
         throw new Error(data.error ?? 'Re-analysis failed.');
       }
-      setActiveInvestigation(data.investigation);
+
+      let finalRecord = data.investigation;
+      let fallbackUsed = Boolean(data.aiFallbackUsed);
+      let notice = data.notice;
+
+      if (data.jobId) {
+        const finalData = await pollJobUntilDone(data.jobId);
+        if (finalData.job.status === 'failed') {
+          throw new Error(finalData.job.error ?? 'Re-analysis failed.');
+        }
+        finalRecord = finalData.investigation;
+        fallbackUsed = finalData.job.aiFallbackUsed;
+        notice = finalData.job.notice;
+      }
+
+      if (!finalRecord) {
+        throw new Error('Re-analysis did not return an updated investigation.');
+      }
+      setActiveInvestigation(finalRecord);
       await refreshHistory();
-      pushToast(
-        'success',
-        'Root cause updated',
-        data.investigation.rootCauseReport.mode === 'gemini'
-          ? 'Re-analyzed with Google Gemini'
-          : 'Re-analyzed with Local Rule Engine'
-      );
+      if (fallbackUsed) {
+        pushToast(
+          'info',
+          'Updated with local rule engine',
+          notice ?? 'AI was temporarily unavailable; previous log data remained intact.'
+        );
+      } else {
+        pushToast(
+          'success',
+          'Root cause updated',
+          finalRecord.rootCauseReport.mode === 'gemini'
+            ? 'Re-analyzed with Google Gemini'
+            : 'Re-analyzed with Local Rule Engine'
+        );
+      }
     } catch (err) {
       pushToast('error', 'Re-analysis failed', err instanceof Error ? err.message : undefined);
     } finally {
@@ -1129,7 +1322,7 @@ export default function App() {
           className="mx-auto w-full max-w-[1440px] flex-1 p-4 sm:p-6 space-y-5"
         >
           {analyzing && progress && activeNav !== 'upload' && (
-            <AnalysisProgressPanel progress={progress} />
+            <AnalysisProgressPanel progress={progress} onCancel={handleCancelAnalysis} />
           )}
 
           <div key={activeNav} className="animate-view-enter space-y-5">
@@ -1257,6 +1450,7 @@ export default function App() {
                 onUploadFile={handleUploadFile}
                 onAnalyzePaste={handleAnalyzePaste}
                 onRunSample={handleRunSample}
+                onCancelAnalysis={handleCancelAnalysis}
               />
             )}
 

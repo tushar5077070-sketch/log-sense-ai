@@ -290,7 +290,53 @@ export interface AnalysisProgressEvent {
   label?: string;
   detail?: string;
   percent?: number;
+  stageIndex?: number;
+  totalStages?: number;
+  linesProcessed?: number;
+  entriesParsed?: number;
+  bytesProcessed?: number;
+  totalBytes?: number;
   investigation?: InvestigationRecord;
+  aiFallbackUsed?: boolean;
+  notice?: string;
+  error?: string;
+}
+
+export type JobStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'completed_with_fallback'
+  | 'failed'
+  | 'cancelled';
+
+export interface JobProgressSnapshot {
+  stage: AnalysisStageId | 'queued';
+  stageIndex: number;
+  totalStages: number;
+  label: string;
+  detail: string;
+  linesProcessed?: number;
+  entriesParsed?: number;
+  bytesProcessed?: number;
+  totalBytes?: number;
+  stageDurationsMs: Partial<Record<AnalysisStageId, number>>;
+}
+
+export interface AnalysisJobPublic {
+  id: string;
+  kind: 'analyze' | 'reanalyze';
+  sourceName: string;
+  status: JobStatus;
+  queuePosition: number;
+  createdAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  elapsedMs: number;
+  progress: JobProgressSnapshot;
+  investigationId: string | null;
+  aiFallbackUsed: boolean;
+  notice?: string;
   error?: string;
 }
 
