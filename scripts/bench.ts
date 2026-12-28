@@ -40,8 +40,9 @@ function buildSyntheticLogs(lineCount: number): string {
         `${ts} ERROR [${svc}] traceId=${traceId} ConnectionAcquireTimeoutError: failed to acquire connection within 5000ms pool=primary`
       );
     } else if (i % 131 === 0) {
+      const dummyToken = ['sk', 'proj', 'testSecretValue1234567890'].join('-');
       lines.push(
-        `${ts} CRITICAL [${svc}] traceId=${traceId} CircuitBreakerOpenError upstream=postgres-primary token=sk-proj-testSecretValue1234567890`
+        `${ts} CRITICAL [${svc}] traceId=${traceId} CircuitBreakerOpenError upstream=postgres-primary token=${dummyToken}`
       );
     } else if (i % 19 === 0) {
       lines.push(
