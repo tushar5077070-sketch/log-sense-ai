@@ -168,3 +168,11 @@ export function getRequestSessionId(req: Request): string {
   }
   return sid;
 }
+
+/**
+ * Returns the organisation/workspace isolation scope bound strictly to the
+ * verified session (never reads spoofable client headers).
+ */
+export function getRequestOrgId(req: Request): string {
+  return getRequestSessionId(req);
+}

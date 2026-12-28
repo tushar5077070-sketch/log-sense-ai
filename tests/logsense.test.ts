@@ -9,11 +9,22 @@ import {
   deleteInvestigation,
   findSimilarInvestigations,
   getInvestigationById,
+  listIncidentFingerprints,
   listInvestigations,
+  listMatchVerifications,
   saveChatMessage,
   saveInvestigation,
+  saveMatchVerification,
+  updateInvestigationKnowledge,
   updateInvestigationStatus,
 } from '../server/modules/database.ts';
+import {
+  buildHistoricalAnalytics,
+  buildIncidentComparison,
+  categorizeIncident,
+  extractFingerprintSource,
+  findSimilarIncidentMatches,
+} from '../server/modules/incidentIntelligence.ts';
 import { analyzeLogMetrics } from '../server/modules/errorDetector.ts';
 import { parseLogContent, parseLogStream } from '../server/modules/logParser.ts';
 import {
@@ -939,4 +950,297 @@ test('timeline exporters generate valid JSON, safe CSV (formula-injection neutra
   const csv = formatTimelineAsCsv(tl, 'export_test.log');
   assert.equal(csv.includes('"=cmd'), false, 'CSV cells starting with = must be formula-neutralized');
   assert.ok(csv.includes('"\'=cmd'), 'Expected leading single quote neutralizing formula prefix');
+});
+
+function buildTestInvestigation(
+  id: string,
+  fileName: string,
+  raw: string,
+  options: { status?: 'open' | 'investigating' | 'resolved'; createdAt?: string } = {}
+): InvestigationRecord {
+  const parsed = parseLogContent(raw, fileName);
+  const clusters = clusterErrorPatterns(parsed.entries);
+  const { summary, timeSeries } = analyzeLogMetrics(
+    parsed.entries,
+    parsed.totalRawLines,
+    parsed.malformedLineCount,
+    { formatDetection: parsed.formatDetection, duplicateSummary: summarizeDuplicates(parsed.entries, clusters) }
+  );
+  const anomalies = detectFrequencyAnomalies(timeSeries, parsed.entries);
+  const chains = buildCorrelationChains(parsed.entries);
+  const causalityGraph = buildCausalityGraph(parsed.entries, clusters, chains);
+  const rootCauseReport = runLocalRuleBasedAnalysis(
+    parsed.entries,
+    summary,
+    clusters,
+    anomalies,
+    chains
+  );
+  return {
+    id,
+    fileName,
+    fileFormat: parsed.detectedFormat,
+    fileSizeBytes: Buffer.byteLength(raw, 'utf8'),
+    status: options.status ?? 'open',
+    createdAt: options.createdAt ?? new Date().toISOString(),
+    summary,
+    timeSeries,
+    errorClusters: clusters,
+    anomalies,
+    correlationChains: chains,
+    causalityGraph,
+    redaction: { redactionCount: 0, redactionTypes: [] },
+    rootCauseReport,
+    logEntries: parsed.entries,
+    chatMessages: [],
+  };
+}
+
+test('incidentIntelligence categorizes incidents, scores multi-signal similarity, surfaces divergence notes, and flags regressions honestly', () => {
+  const dbRawA = [
+    '2026-10-01T10:00:00Z WARNING [db-pool] Connection pool saturation at 94% error_code=PG_POOL_FULL',
+    '2026-10-01T10:00:02Z ERROR [orders-api] Postgres query timeout waiting for connection error_code=PG_POOL_FULL',
+    '2026-10-01T10:00:04Z CRITICAL [orders-api] Database connection pool exhausted error_code=PG_POOL_FULL',
+  ].join('\n');
+  const dbRawB = [
+    '2026-10-03T11:00:00Z WARNING [db-pool] Connection pool saturation at 96% error_code=PG_POOL_FULL',
+    '2026-10-03T11:00:02Z ERROR [orders-api] Postgres query timeout waiting for connection error_code=PG_POOL_FULL',
+    '2026-10-03T11:00:03Z CRITICAL [orders-api] Database connection pool exhausted error_code=PG_POOL_FULL',
+  ].join('\n');
+  // Same wording, different service and different error code -> must show divergence notes
+  const dbDifferentSvcRaw = [
+    '2026-10-04T09:00:00Z ERROR [analytics-worker] Postgres query timeout waiting for connection error_code=QUERY_CANCELLED',
+    '2026-10-04T09:00:01Z CRITICAL [analytics-worker] Database connection pool exhausted error_code=QUERY_CANCELLED',
+  ].join('\n');
+  const memRaw = [
+    '2026-10-02T08:00:00Z WARNING [render-svc] Heap usage climbed to 92% with long GC pause',
+    '2026-10-02T08:00:05Z FATAL [render-svc] Out of memory: JavaScript heap out of memory SIGKILL',
+  ].join('\n');
+  const netRaw = [
+    '2026-10-02T14:00:00Z ERROR [edge-proxy] DNS lookup failed and TLS handshake reset ECONNRESET',
+    '2026-10-02T14:00:02Z CRITICAL [edge-proxy] Bad gateway HTTP_502 upstream certificate failure',
+  ].join('\n');
+
+  const dbRecA = buildTestInvestigation('inv-db-a', 'pg_outage_1.log', dbRawA, {
+    status: 'resolved',
+    createdAt: '2026-10-01T10:05:00.000Z',
+  });
+  const dbRecB = buildTestInvestigation('inv-db-b', 'pg_outage_2.log', dbRawB, {
+    status: 'open',
+    createdAt: '2026-10-03T11:05:00.000Z',
+  });
+  const dbDiffSvcRec = buildTestInvestigation('inv-db-diff', 'analytics_timeout.log', dbDifferentSvcRaw, {
+    status: 'open',
+    createdAt: '2026-10-04T09:05:00.000Z',
+  });
+  const memRec = buildTestInvestigation('inv-mem', 'heap_oom.log', memRaw, {
+    status: 'open',
+    createdAt: '2026-10-02T08:05:00.000Z',
+  });
+  const netRec = buildTestInvestigation('inv-net', 'dns_tls.log', netRaw, {
+    status: 'open',
+    createdAt: '2026-10-02T14:05:00.000Z',
+  });
+
+  // 1. Categorization
+  assert.equal(categorizeIncident(dbRecA), 'Database');
+  assert.equal(categorizeIncident(memRec), 'Memory & Performance');
+  assert.equal(categorizeIncident(netRec), 'Network & Connectivity');
+
+  const fpA = extractFingerprintSource(dbRecA, {
+    verifiedRootCause: 'Unclosed transaction leaked pool connections.',
+    approvedResolution: 'Deploy idle-in-transaction timeout 15s and upgrade pool size.',
+    resolvedAt: '2026-10-01T12:05:00.000Z',
+  });
+  const fpB = extractFingerprintSource(dbRecB);
+  const fpDiff = extractFingerprintSource(dbDiffSvcRec);
+  const fpMem = extractFingerprintSource(memRec);
+  const fpNet = extractFingerprintSource(netRec);
+
+  // 2. Multi-signal similarity & regression flag on resolved incident
+  const matchesForB = findSimilarIncidentMatches(fpB, [fpA, fpDiff, fpMem, fpNet]);
+  assert.ok(matchesForB.length >= 1);
+  assert.equal(matchesForB[0].targetId, 'inv-db-a');
+  assert.equal(matchesForB[0].isRegression, true);
+  assert.equal(matchesForB[0].signals.errorCodeScore, 100);
+  assert.equal(matchesForB[0].signals.serviceScore, 100);
+  assert.ok(matchesForB[0].signals.compositeScore >= 70);
+  assert.equal(matchesForB[0].confidenceLabel, 'Strong match (verify)');
+  assert.ok(matchesForB[0].approvedResolution?.includes('idle-in-transaction'));
+
+  // 3. Divergence notes when wording overlaps across different services/error codes
+  const diffMatches = findSimilarIncidentMatches(fpDiff, [fpA, fpB], [], { minScore: 10 });
+  const matchDiffToA = diffMatches.find((m) => m.targetId === 'inv-db-a');
+  assert.ok(matchDiffToA, 'Expected overlapping-text candidate to be returned for review');
+  assert.ok(
+    matchDiffToA.divergenceNotes.some((n) => /services differ/i.test(n)),
+    'Expected divergence warning when affected services differ'
+  );
+  assert.ok(
+    matchDiffToA.divergenceNotes.some((n) => /error codes do not match/i.test(n)),
+    'Expected divergence warning when error codes differ'
+  );
+
+  // 4. Rejecting a match clears isRegression
+  const rejectedMatches = findSimilarIncidentMatches(fpB, [fpA], [
+    {
+      sourceInvestigationId: 'inv-db-b',
+      targetInvestigationId: 'inv-db-a',
+      verdict: 'rejected',
+      note: 'Different upstream trigger after inspection.',
+      verifiedBy: 'On-call engineer',
+      verifiedAt: '2026-10-03T11:10:00.000Z',
+    },
+  ]);
+  const rejectedToA = rejectedMatches.find((m) => m.targetId === 'inv-db-a');
+  assert.ok(rejectedToA);
+  assert.equal(rejectedToA.isRegression, false);
+  assert.equal(rejectedToA.verdict, 'rejected');
+
+  // 5. Side-by-side comparison reports shared vs unique templates/services/codes
+  const sameComparison = buildIncidentComparison(fpB, fpA);
+  assert.ok(sameComparison.sharedTemplates.length >= 1);
+
+  const comparison = buildIncidentComparison(fpDiff, fpA);
+  assert.ok(comparison.onlyInSourceServices.includes('analytics-worker'));
+  assert.ok(comparison.onlyInTargetServices.includes('db-pool'));
+  assert.ok(comparison.onlyInSourceCodes.includes('QUERY_CANCELLED'));
+  assert.ok(comparison.onlyInTargetCodes.includes('PG_POOL_FULL'));
+  assert.match(comparison.cautionNote, /does not guarantee the same root cause/i);
+
+  // 6. Historical analytics counts recurring errors across >= 2 distinct investigations
+  const analytics = buildHistoricalAnalytics([fpA, fpB, fpDiff, fpMem, fpNet], [
+    {
+      sourceInvestigationId: 'inv-db-b',
+      targetInvestigationId: 'inv-db-a',
+      verdict: 'confirmed',
+      note: 'Same leaked transaction bug.',
+      verifiedBy: 'Alex',
+      verifiedAt: '2026-10-03T11:15:00.000Z',
+    },
+  ]);
+  assert.equal(analytics.totalInvestigations, 5);
+  assert.equal(analytics.resolvedCount, 1);
+  assert.equal(analytics.verifiedRootCauseCount, 1);
+  assert.equal(analytics.approvedResolutionCount, 1);
+  assert.equal(analytics.confirmedMatchCount, 1);
+  assert.ok(analytics.potentialRegressionCount >= 1);
+  assert.equal(analytics.avgResolutionHours, 2);
+  assert.ok(analytics.topRecurringErrors.length >= 1);
+  assert.ok(analytics.topRecurringErrors[0].incidentCount >= 2);
+  assert.equal(analytics.topRecurringErrors[0].hasApprovedResolution, true);
+  assert.ok(analytics.byCategory.some((c) => c.category === 'Database' && c.count === 3));
+});
+
+test('SQLite historical knowledge and match verifications enforce strict (ownerId, orgId) isolation', () => {
+  const ownerA = `owner-intel-a-${crypto.randomUUID()}`;
+  const ownerB = `owner-intel-b-${crypto.randomUUID()}`;
+  const orgOne = `org-1-${crypto.randomUUID()}`;
+  const orgTwo = `org-2-${crypto.randomUUID()}`;
+  const idA1 = `inv-intel-a1-${crypto.randomUUID()}`;
+  const idA2 = `inv-intel-a2-${crypto.randomUUID()}`;
+  const idOtherOrg = `inv-intel-org2-${crypto.randomUUID()}`;
+
+  const raw = [
+    '2026-11-01T10:00:00Z ERROR [db-pool] Connection pool exhausted error_code=PG_FULL',
+    '2026-11-01T10:00:02Z CRITICAL [orders-api] Database query timeout error_code=PG_FULL',
+  ].join('\n');
+
+  try {
+    const rec1 = buildTestInvestigation(idA1, 'hist_1.log', raw);
+    const rec2 = buildTestInvestigation(idA2, 'hist_2.log', raw);
+    const recOtherOrg = buildTestInvestigation(idOtherOrg, 'hist_org2.log', raw);
+
+    saveInvestigation(rec1, ownerA, orgOne);
+    saveInvestigation(rec2, ownerA, orgOne);
+    saveInvestigation(recOtherOrg, ownerA, orgTwo);
+
+    // Save verified knowledge on (ownerA, orgOne)
+    const updated = updateInvestigationKnowledge(
+      idA1,
+      ownerA,
+      {
+        category: 'Database',
+        verifiedRootCause: 'Missing index caused lock pile-up.',
+        verifiedBy: 'Sam',
+        approvedResolution: 'Add composite index on orders(status, created_at).',
+        resolutionApprovedBy: 'Sam',
+      },
+      orgOne
+    );
+    assert.ok(updated);
+    assert.equal(updated.category, 'Database');
+    assert.equal(updated.knowledge?.verifiedRootCause, 'Missing index caused lock pile-up.');
+    assert.equal(updated.knowledge?.approvedResolution, 'Add composite index on orders(status, created_at).');
+
+    // Cross-org and cross-owner knowledge updates MUST fail
+    assert.equal(
+      updateInvestigationKnowledge(idA1, ownerA, { verifiedRootCause: 'Tampered' }, orgTwo),
+      null
+    );
+    assert.equal(
+      updateInvestigationKnowledge(idA1, ownerB, { verifiedRootCause: 'Tampered' }, orgOne),
+      null
+    );
+
+    // Mark idA1 resolved and verify resolvedAt persisted
+    const resolved = updateInvestigationStatus(idA1, ownerA, 'resolved', orgOne);
+    assert.ok(resolved?.knowledge?.resolvedAt);
+
+    // Fingerprint list strictly scoped to (ownerId, orgId)
+    const orgOneFps = listIncidentFingerprints(ownerA, orgOne);
+    const orgTwoFps = listIncidentFingerprints(ownerA, orgTwo);
+    assert.equal(orgOneFps.length, 2);
+    assert.equal(orgTwoFps.length, 1);
+    assert.equal(orgTwoFps[0].id, idOtherOrg);
+    assert.equal(listIncidentFingerprints(ownerB, orgOne).length, 0);
+
+    // Match verification succeeds inside same (ownerId, orgId)
+    const okVerify = saveMatchVerification({
+      ownerId: ownerA,
+      orgId: orgOne,
+      sourceInvestigationId: idA2,
+      targetInvestigationId: idA1,
+      verdict: 'confirmed',
+      note: 'Verified identical query plan regression.',
+      verifiedBy: 'Sam',
+    });
+    assert.ok(okVerify);
+    assert.equal(okVerify.verdict, 'confirmed');
+
+    // Cross-org / cross-owner match verification MUST be rejected
+    assert.equal(
+      saveMatchVerification({
+        ownerId: ownerA,
+        orgId: orgOne,
+        sourceInvestigationId: idA2,
+        targetInvestigationId: idOtherOrg,
+        verdict: 'confirmed',
+      }),
+      null
+    );
+    assert.equal(
+      saveMatchVerification({
+        ownerId: ownerB,
+        orgId: orgOne,
+        sourceInvestigationId: idA2,
+        targetInvestigationId: idA1,
+        verdict: 'confirmed',
+      }),
+      null
+    );
+
+    assert.equal(listMatchVerifications(ownerA, orgOne).length, 1);
+    assert.equal(listMatchVerifications(ownerA, orgTwo).length, 0);
+    assert.equal(listMatchVerifications(ownerB, orgOne).length, 0);
+
+    // Verify knowledge survived reload
+    const reloaded = getInvestigationById(idA1, ownerA, orgOne);
+    assert.equal(reloaded?.knowledge?.verifiedRootCause, 'Missing index caused lock pile-up.');
+    assert.equal(reloaded?.status, 'resolved');
+  } finally {
+    deleteInvestigation(idA1, ownerA);
+    deleteInvestigation(idA2, ownerA);
+    deleteInvestigation(idOtherOrg, ownerA);
+  }
 });

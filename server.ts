@@ -9,8 +9,10 @@ import type {
   AnalysisProgressEvent,
   AnalysisStageId,
   ChatMessage,
+  IncidentCategory,
   InvestigationRecord,
   InvestigationStatus,
+  MatchVerdict,
 } from './src/types/logsense.ts';
 import { answerLogQuestion, generateRootCauseAnalysis } from './server/modules/aiAnalyzer.ts';
 import {
@@ -18,14 +20,27 @@ import {
   deleteInvestigation,
   findSimilarInvestigations,
   getInvestigationById,
+  listIncidentFingerprints,
   listInvestigations,
+  listMatchVerifications,
   saveChatMessage,
   saveInvestigation,
+  saveMatchVerification,
+  updateInvestigationKnowledge,
   updateInvestigationReport,
   updateInvestigationStatus,
 } from './server/modules/database.ts';
 import {
+  buildHistoricalAnalytics,
+  buildIncidentComparison,
+  categorizeIncident,
+  extractFingerprintSource,
+  findSimilarIncidentMatches,
+  INCIDENT_CATEGORIES,
+} from './server/modules/incidentIntelligence.ts';
+import {
   csrfOriginCheck,
+  getRequestOrgId,
   getRequestSessionId,
   sessionMiddleware,
 } from './server/modules/session.ts';
@@ -281,6 +296,14 @@ async function runFullAnalysisPipeline(params: {
       summary.severityCounts.FATAL >
     0;
 
+  const category = categorizeIncident({
+    fileName,
+    rootCauseReport,
+    errorClusters,
+    summary,
+    logEntries: parsed.entries,
+  });
+
   const record: InvestigationRecord = {
     id: crypto.randomUUID(),
     fileName,
@@ -288,6 +311,17 @@ async function runFullAnalysisPipeline(params: {
     fileSizeBytes,
     status: hasFailures ? 'investigating' : 'resolved',
     createdAt: new Date().toISOString(),
+    category,
+    knowledge: {
+      category,
+      verifiedRootCause: null,
+      verifiedBy: null,
+      verifiedAt: null,
+      approvedResolution: null,
+      resolutionApprovedBy: null,
+      resolutionApprovedAt: null,
+      resolvedAt: hasFailures ? null : new Date().toISOString(),
+    },
     summary,
     timeSeries,
     errorClusters,
@@ -300,10 +334,21 @@ async function runFullAnalysisPipeline(params: {
     chatMessages: [],
   };
 
-  saveInvestigation(record, ownerId);
+  const orgId = ownerId;
+  saveInvestigation(record, ownerId, orgId);
+
+  const candidates = listIncidentFingerprints(ownerId, orgId);
+  const verifications = listMatchVerifications(ownerId, orgId);
+  const similarIncidents = findSimilarIncidentMatches(
+    extractFingerprintSource(record),
+    candidates,
+    verifications,
+    { minScore: 25, limit: 8 }
+  );
 
   return {
     ...record,
+    similarIncidents,
     reconstructedTimeline: reconstructIncidentTimeline(record.logEntries, record.anomalies),
   };
 }
@@ -497,10 +542,124 @@ async function startServer() {
     }
   });
 
+  const VALID_CATEGORIES = new Set<string>(INCIDENT_CATEGORIES);
+  const VALID_VERDICTS = new Set<string>(['unverified', 'confirmed', 'related', 'rejected']);
+
+  const attachLiveIntelligence = (
+    record: InvestigationRecord,
+    ownerId: string,
+    orgId: string
+  ): InvestigationRecord => {
+    const candidates = listIncidentFingerprints(ownerId, orgId);
+    const verifications = listMatchVerifications(ownerId, orgId);
+    const similarIncidents = findSimilarIncidentMatches(
+      extractFingerprintSource(record),
+      candidates,
+      verifications,
+      { minScore: 25, limit: 8 }
+    );
+    return {
+      ...record,
+      similarIncidents,
+      reconstructedTimeline:
+        record.reconstructedTimeline ??
+        reconstructIncidentTimeline(record.logEntries, record.anomalies),
+    };
+  };
+
   app.get('/api/investigations', (req: Request, res: Response) => {
     try {
-      const items = listInvestigations(getRequestSessionId(req));
-      res.json({ investigations: items });
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const items = listInvestigations(ownerId, orgId);
+      const fingerprints = listIncidentFingerprints(ownerId, orgId);
+      const verifications = listMatchVerifications(ownerId, orgId);
+      const fpById = new Map(fingerprints.map((f) => [f.id, f]));
+
+      // Compute potential regression indicator (active incident matching a previously resolved one)
+      const enriched = items.map((item) => {
+        const fp = fpById.get(item.id);
+        let isRegression = false;
+        let regressionOfId: string | null = null;
+        let regressionOfFileName: string | null = null;
+        if (fp && item.status !== 'resolved') {
+          const matches = findSimilarIncidentMatches(fp, fingerprints, verifications, {
+            minScore: 45,
+            limit: 4,
+          });
+          const reg = matches.find((m) => m.isRegression);
+          if (reg) {
+            isRegression = true;
+            regressionOfId = reg.targetId;
+            regressionOfFileName = reg.fileName;
+          }
+        }
+        return {
+          ...item,
+          isRegression,
+          regressionOfId,
+          regressionOfFileName,
+        };
+      });
+
+      const q = String(req.query.q ?? '').trim().toLowerCase();
+      const categoryFilter = String(req.query.category ?? '').trim();
+      const statusFilter = String(req.query.status ?? '').trim();
+      const serviceFilter = String(req.query.service ?? '').trim().toLowerCase();
+      const verifiedOnly = req.query.hasVerifiedRootCause === 'true';
+      const approvedOnly = req.query.hasApprovedResolution === 'true';
+      const regressionOnly = req.query.regressionOnly === 'true';
+
+      const filtered = enriched.filter((item) => {
+        if (statusFilter === 'active' && item.status === 'resolved') return false;
+        if (statusFilter && statusFilter !== 'all' && statusFilter !== 'active' && item.status !== statusFilter) {
+          return false;
+        }
+        if (categoryFilter && categoryFilter !== 'ALL' && item.category !== categoryFilter) {
+          return false;
+        }
+        if (
+          serviceFilter &&
+          serviceFilter !== 'all' &&
+          !(item.services ?? []).some((s) => s.toLowerCase().includes(serviceFilter))
+        ) {
+          return false;
+        }
+        if (verifiedOnly && !item.verifiedRootCause) return false;
+        if (approvedOnly && !item.approvedResolution) return false;
+        if (regressionOnly && !item.isRegression) return false;
+        if (q) {
+          const hay = [
+            item.fileName,
+            item.probableRootCause,
+            item.verifiedRootCause ?? '',
+            item.approvedResolution ?? '',
+            item.category ?? '',
+            item.status,
+            ...(item.services ?? []),
+          ]
+            .join(' ')
+            .toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      res.json({ investigations: filtered });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.get('/api/intelligence/analytics', (req: Request, res: Response) => {
+    try {
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const snapshots = listIncidentFingerprints(ownerId, orgId);
+      const verifications = listMatchVerifications(ownerId, orgId);
+      const analytics = buildHistoricalAnalytics(snapshots, verifications);
+      res.json({ analytics });
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
@@ -509,10 +668,9 @@ async function startServer() {
 
   app.get('/api/investigations/:id', (req: Request, res: Response) => {
     try {
-      const record = getInvestigationById(
-        String(req.params.id),
-        getRequestSessionId(req)
-      );
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const record = getInvestigationById(String(req.params.id), ownerId, orgId);
       if (!record) {
         res.status(404).json({ error: 'Investigation not found.' });
         return;
@@ -524,13 +682,146 @@ async function startServer() {
           record.correlationChains
         );
       }
-      if (!record.reconstructedTimeline) {
-        record.reconstructedTimeline = reconstructIncidentTimeline(
-          record.logEntries,
-          record.anomalies
-        );
+      res.json({ investigation: attachLiveIntelligence(record, ownerId, orgId) });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.patch('/api/investigations/:id/knowledge', (req: Request, res: Response) => {
+    try {
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+
+      const patch: {
+        category?: IncidentCategory;
+        verifiedRootCause?: string | null;
+        verifiedBy?: string | null;
+        approvedResolution?: string | null;
+        resolutionApprovedBy?: string | null;
+      } = {};
+
+      if (body.category !== undefined) {
+        const cat = String(body.category);
+        if (!VALID_CATEGORIES.has(cat)) {
+          res.status(400).json({ error: 'Invalid incident category.' });
+          return;
+        }
+        patch.category = cat as IncidentCategory;
       }
-      res.json({ investigation: record });
+      if (body.verifiedRootCause !== undefined) {
+        patch.verifiedRootCause =
+          body.verifiedRootCause === null ? null : String(body.verifiedRootCause);
+      }
+      if (body.verifiedBy !== undefined) {
+        patch.verifiedBy = body.verifiedBy === null ? null : String(body.verifiedBy);
+      }
+      if (body.approvedResolution !== undefined) {
+        patch.approvedResolution =
+          body.approvedResolution === null ? null : String(body.approvedResolution);
+      }
+      if (body.resolutionApprovedBy !== undefined) {
+        patch.resolutionApprovedBy =
+          body.resolutionApprovedBy === null ? null : String(body.resolutionApprovedBy);
+      }
+
+      const updated = updateInvestigationKnowledge(
+        String(req.params.id),
+        ownerId,
+        patch,
+        orgId
+      );
+      if (!updated) {
+        res.status(404).json({ error: 'Investigation not found.' });
+        return;
+      }
+      res.json({ investigation: attachLiveIntelligence(updated, ownerId, orgId) });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.get('/api/investigations/:id/similar', (req: Request, res: Response) => {
+    try {
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const record = getInvestigationById(String(req.params.id), ownerId, orgId);
+      if (!record) {
+        res.status(404).json({ error: 'Investigation not found.' });
+        return;
+      }
+      const candidates = listIncidentFingerprints(ownerId, orgId);
+      const verifications = listMatchVerifications(ownerId, orgId);
+      const matches = findSimilarIncidentMatches(
+        extractFingerprintSource(record),
+        candidates,
+        verifications,
+        { minScore: 20, limit: 12 }
+      );
+      res.json({ matches });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.get('/api/investigations/:id/compare/:otherId', (req: Request, res: Response) => {
+    try {
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const sourceRec = getInvestigationById(String(req.params.id), ownerId, orgId);
+      const targetRec = getInvestigationById(String(req.params.otherId), ownerId, orgId);
+      if (!sourceRec || !targetRec) {
+        res.status(404).json({ error: 'One or both investigations were not found.' });
+        return;
+      }
+      const verifications = listMatchVerifications(ownerId, orgId);
+      const comparison = buildIncidentComparison(
+        extractFingerprintSource(sourceRec),
+        extractFingerprintSource(targetRec),
+        verifications
+      );
+      res.json({ comparison });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.post('/api/investigations/:id/matches/:targetId/verify', (req: Request, res: Response) => {
+    try {
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const verdict = String(req.body?.verdict ?? '');
+      if (!VALID_VERDICTS.has(verdict)) {
+        res.status(400).json({
+          error: 'Invalid verdict. Expected unverified, confirmed, related, or rejected.',
+        });
+        return;
+      }
+      const saved = saveMatchVerification({
+        ownerId,
+        orgId,
+        sourceInvestigationId: String(req.params.id),
+        targetInvestigationId: String(req.params.targetId),
+        verdict: verdict as MatchVerdict,
+        note: req.body?.note !== undefined ? String(req.body.note) : null,
+        verifiedBy: req.body?.verifiedBy !== undefined ? String(req.body.verifiedBy) : null,
+      });
+      if (!saved) {
+        res.status(404).json({ error: 'One or both investigations were not found.' });
+        return;
+      }
+      const record = getInvestigationById(String(req.params.id), ownerId, orgId);
+      res.json({
+        verification: saved,
+        similarIncidents: record
+          ? attachLiveIntelligence(record, ownerId, orgId).similarIncidents ?? []
+          : [],
+      });
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
@@ -539,6 +830,8 @@ async function startServer() {
 
   app.patch('/api/investigations/:id/status', (req: Request, res: Response) => {
     try {
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
       const status = req.body?.status as InvestigationStatus;
       if (!VALID_STATUSES.has(status)) {
         res.status(400).json({ error: 'Invalid status. Expected open, investigating, or resolved.' });
@@ -546,14 +839,15 @@ async function startServer() {
       }
       const updated = updateInvestigationStatus(
         String(req.params.id),
-        getRequestSessionId(req),
-        status
+        ownerId,
+        status,
+        orgId
       );
       if (!updated) {
         res.status(404).json({ error: 'Investigation not found.' });
         return;
       }
-      res.json({ investigation: updated });
+      res.json({ investigation: attachLiveIntelligence(updated, ownerId, orgId) });
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });

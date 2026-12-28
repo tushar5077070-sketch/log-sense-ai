@@ -21,10 +21,14 @@ import {
 import type {
   AnalysisProgressEvent,
   AnalysisStageId,
+  HistoricalAnalytics,
+  IncidentCategory,
+  IncidentComparison,
   InvestigationListItem,
   InvestigationRecord,
   InvestigationStatus,
   LogLevel,
+  MatchVerdict,
   ParsedLogEntry,
   SampleLogMeta,
   TimeSeriesBucket,
@@ -35,6 +39,7 @@ import {
   type PipelineProgressState,
 } from './components/AnalysisProgressPanel';
 import { AssistantDrawer } from './components/AssistantDrawer';
+import { HistoricalMatchCompareModal } from './components/HistoricalMatchCompareModal';
 import { HistoryView, type HistoryStatusFilter } from './components/HistoryView';
 import { LogExplorerView } from './components/LogExplorerView';
 import { OverviewView } from './components/OverviewView';
@@ -231,6 +236,14 @@ export default function App() {
   const [reanalyzing, setReanalyzing] = useState(false);
   const [chatSending, setChatSending] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [savingKnowledge, setSavingKnowledge] = useState(false);
+  const [analytics, setAnalytics] = useState<HistoricalAnalytics | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [comparison, setComparison] = useState<IncidentComparison | null>(null);
+  const [compareLoading, setCompareLoading] = useState(false);
+  const [compareError, setCompareError] = useState<string | null>(null);
+  const [savingVerdict, setSavingVerdict] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const pushToast = useCallback(
@@ -537,6 +550,120 @@ export default function App() {
       pushToast('info', `Investigation marked as ${status}`);
     } catch (err) {
       pushToast('error', 'Status update failed', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const refreshAnalytics = useCallback(async () => {
+    setAnalyticsLoading(true);
+    try {
+      const res = await fetch('/api/intelligence/analytics');
+      if (!res.ok) return;
+      const data = (await res.json()) as { analytics?: HistoricalAnalytics };
+      if (data.analytics) setAnalytics(data.analytics);
+    } catch {
+      // Non-blocking background analytics fetch
+    } finally {
+      setAnalyticsLoading(false);
+    }
+  }, []);
+
+  const handleSaveKnowledge = async (patch: {
+    category: IncidentCategory;
+    verifiedRootCause: string | null;
+    verifiedBy: string | null;
+    approvedResolution: string | null;
+    resolutionApprovedBy: string | null;
+  }) => {
+    if (!activeInvestigation) return;
+    setSavingKnowledge(true);
+    try {
+      const res = await fetch(`/api/investigations/${activeInvestigation.id}/knowledge`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = (await res.json()) as {
+        investigation?: InvestigationRecord;
+        error?: string;
+      };
+      if (!res.ok || !data.investigation) {
+        throw new Error(data.error ?? 'Could not save verified knowledge.');
+      }
+      setActiveInvestigation(data.investigation);
+      await Promise.all([refreshHistory(), refreshAnalytics()]);
+      pushToast('success', 'Verified incident knowledge saved');
+    } catch (err) {
+      pushToast('error', 'Save failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setSavingKnowledge(false);
+    }
+  };
+
+  const handleCompareIncidents = async (sourceId: string, targetId: string) => {
+    setCompareOpen(true);
+    setCompareLoading(true);
+    setCompareError(null);
+    setComparison(null);
+    try {
+      const res = await fetch(`/api/investigations/${sourceId}/compare/${targetId}`);
+      const data = (await res.json()) as {
+        comparison?: IncidentComparison;
+        error?: string;
+      };
+      if (!res.ok || !data.comparison) {
+        throw new Error(data.error ?? 'Could not compare incidents.');
+      }
+      setComparison(data.comparison);
+    } catch (err) {
+      setCompareError(err instanceof Error ? err.message : 'Comparison failed.');
+    } finally {
+      setCompareLoading(false);
+    }
+  };
+
+  const handleSubmitMatchVerdict = async (params: {
+    sourceId: string;
+    targetId: string;
+    verdict: MatchVerdict;
+    note: string;
+    verifiedBy: string;
+  }) => {
+    setSavingVerdict(true);
+    try {
+      const res = await fetch(
+        `/api/investigations/${params.sourceId}/matches/${params.targetId}/verify`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            verdict: params.verdict,
+            note: params.note,
+            verifiedBy: params.verifiedBy,
+          }),
+        }
+      );
+      const data = (await res.json()) as {
+        similarIncidents?: InvestigationRecord['similarIncidents'];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error ?? 'Could not save verification.');
+      }
+      if (activeInvestigation?.id === params.sourceId && data.similarIncidents) {
+        setActiveInvestigation((prev) =>
+          prev ? { ...prev, similarIncidents: data.similarIncidents } : prev
+        );
+      }
+      await Promise.all([
+        handleCompareIncidents(params.sourceId, params.targetId),
+        refreshHistory(),
+        refreshAnalytics(),
+      ]);
+      pushToast('success', `Match marked as ${params.verdict}`);
+    } catch (err) {
+      pushToast('error', 'Verification failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setSavingVerdict(false);
     }
   };
 
@@ -1054,6 +1181,13 @@ export default function App() {
                 onClearChat={handleClearChat}
                 onInspectLine={handleInspectLineInTimeline}
                 onOpenInvestigation={handleOpenInvestigation}
+                savingKnowledge={savingKnowledge}
+                onSaveKnowledge={handleSaveKnowledge}
+                onCompareMatch={(targetId) => {
+                  if (activeInvestigation) {
+                    void handleCompareIncidents(activeInvestigation.id, targetId);
+                  }
+                }}
                 onOpenExplorerWithLevel={(level) => handleOpenExplorerWithLevel(level)}
                 onOpenAssistantDrawer={() => setAssistantOpen(true)}
                 onNavigateUpload={() => setActiveNav('upload')}
@@ -1101,7 +1235,11 @@ export default function App() {
                 history={history}
                 activeInvestigation={activeInvestigation}
                 activeId={activeInvestigation?.id ?? null}
+                analytics={analytics}
+                analyticsLoading={analyticsLoading}
                 initialStatusFilter={historyStatusFilter}
+                onRefreshAnalytics={refreshAnalytics}
+                onCompare={(sourceId, targetId) => void handleCompareIncidents(sourceId, targetId)}
                 onOpen={handleOpenInvestigation}
                 onDelete={handleDeleteInvestigation}
                 onNavigateUpload={() => setActiveNav('upload')}
@@ -1153,6 +1291,21 @@ export default function App() {
       />
 
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+
+      {compareOpen && (
+        <HistoricalMatchCompareModal
+          comparison={comparison}
+          loading={compareLoading}
+          error={compareError}
+          savingVerdict={savingVerdict}
+          onClose={() => setCompareOpen(false)}
+          onSubmitVerdict={(params) => void handleSubmitMatchVerdict(params)}
+          onOpenInvestigation={(id) => {
+            setCompareOpen(false);
+            void handleOpenInvestigation(id);
+          }}
+        />
+      )}
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </div>

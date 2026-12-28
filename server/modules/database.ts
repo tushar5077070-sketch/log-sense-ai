@@ -3,12 +3,21 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   ChatMessage,
+  IncidentCategory,
+  IncidentKnowledge,
   InvestigationListItem,
   InvestigationRecord,
   InvestigationStatus,
+  MatchVerdict,
   ParsedLogEntry,
   RelatedInvestigationRef,
 } from '../../src/types/logsense.ts';
+import {
+  categorizeIncident,
+  extractFingerprintSource,
+  type IncidentFingerprintSource,
+  type StoredMatchVerification,
+} from './incidentIntelligence.ts';
 
 const MAX_STORED_ENTRIES = 5000;
 
@@ -130,15 +139,66 @@ function getDb(): DatabaseSync {
 
   // Safe migrations for existing databases
   const cols = db.prepare(`PRAGMA table_info(investigations)`).all() as Array<{ name: string }>;
-  if (!cols.some((c) => c.name === 'status')) {
+  const hasCol = (name: string) => cols.some((c) => c.name === name);
+  if (!hasCol('status')) {
     db.exec(`ALTER TABLE investigations ADD COLUMN status TEXT NOT NULL DEFAULT 'investigating';`);
   }
-  if (!cols.some((c) => c.name === 'owner_id')) {
+  if (!hasCol('owner_id')) {
     db.exec(`ALTER TABLE investigations ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy';`);
   }
+  if (!hasCol('org_id')) {
+    db.exec(`ALTER TABLE investigations ADD COLUMN org_id TEXT NOT NULL DEFAULT '';`);
+    db.exec(`UPDATE investigations SET org_id = owner_id WHERE org_id = '';`);
+  }
+  if (!hasCol('category')) {
+    db.exec(`ALTER TABLE investigations ADD COLUMN category TEXT NOT NULL DEFAULT 'Uncategorized';`);
+  }
+  if (!hasCol('verified_root_cause')) {
+    db.exec(`ALTER TABLE investigations ADD COLUMN verified_root_cause TEXT;`);
+  }
+  if (!hasCol('verified_by')) {
+    db.exec(`ALTER TABLE investigations ADD COLUMN verified_by TEXT;`);
+  }
+  if (!hasCol('verified_at')) {
+    db.exec(`ALTER TABLE investigations ADD COLUMN verified_at TEXT;`);
+  }
+  if (!hasCol('approved_resolution')) {
+    db.exec(`ALTER TABLE investigations ADD COLUMN approved_resolution TEXT;`);
+  }
+  if (!hasCol('resolution_approved_by')) {
+    db.exec(`ALTER TABLE investigations ADD COLUMN resolution_approved_by TEXT;`);
+  }
+  if (!hasCol('resolution_approved_at')) {
+    db.exec(`ALTER TABLE investigations ADD COLUMN resolution_approved_at TEXT;`);
+  }
+  if (!hasCol('resolved_at')) {
+    db.exec(`ALTER TABLE investigations ADD COLUMN resolved_at TEXT;`);
+  }
+
   db.exec(`
+    CREATE TABLE IF NOT EXISTS incident_match_verifications (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      org_id TEXT NOT NULL,
+      source_investigation_id TEXT NOT NULL,
+      target_investigation_id TEXT NOT NULL,
+      verdict TEXT NOT NULL,
+      note TEXT,
+      verified_by TEXT,
+      verified_at TEXT NOT NULL,
+      UNIQUE(owner_id, org_id, source_investigation_id, target_investigation_id),
+      FOREIGN KEY (source_investigation_id) REFERENCES investigations(id) ON DELETE CASCADE,
+      FOREIGN KEY (target_investigation_id) REFERENCES investigations(id) ON DELETE CASCADE
+    );
+
     CREATE INDEX IF NOT EXISTS idx_investigations_owner_created
       ON investigations(owner_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_investigations_owner_org_created
+      ON investigations(owner_id, org_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_investigations_owner_org_category
+      ON investigations(owner_id, org_id, category);
+    CREATE INDEX IF NOT EXISTS idx_match_verifications_owner_org
+      ON incident_match_verifications(owner_id, org_id, source_investigation_id);
   `);
 
   const chatCols = db.prepare(`PRAGMA table_info(chat_messages)`).all() as Array<{ name: string }>;
@@ -151,14 +211,35 @@ function getDb(): DatabaseSync {
 }
 
 /**
- * Persists a completed investigation record into SQLite scoped strictly to ownerId.
+ * Persists a completed investigation record into SQLite scoped strictly to (ownerId, orgId).
  */
-export function saveInvestigation(record: InvestigationRecord, ownerId: string): void {
+export function saveInvestigation(
+  record: InvestigationRecord,
+  ownerId: string,
+  orgId: string = ownerId
+): void {
   const db = getDb();
+  const category: IncidentCategory = record.category ?? categorizeIncident(record);
+  const resolvedAt =
+    record.knowledge?.resolvedAt ?? (record.status === 'resolved' ? record.createdAt : null);
+
   const { stored, compactedFromCount } = compactEntriesForStorage(record.logEntries);
   const compactRecord: InvestigationRecord = {
     ...record,
     status: record.status ?? 'investigating',
+    category,
+    knowledge: {
+      category,
+      verifiedRootCause: record.knowledge?.verifiedRootCause ?? null,
+      verifiedBy: record.knowledge?.verifiedBy ?? null,
+      verifiedAt: record.knowledge?.verifiedAt ?? null,
+      approvedResolution: record.knowledge?.approvedResolution ?? null,
+      resolutionApprovedBy: record.knowledge?.resolutionApprovedBy ?? null,
+      resolutionApprovedAt: record.knowledge?.resolutionApprovedAt ?? null,
+      resolvedAt,
+    },
+    similarIncidents: undefined,
+    reconstructedTimeline: undefined,
     summary: {
       ...record.summary,
       storedEntryCount: stored.length,
@@ -170,10 +251,13 @@ export function saveInvestigation(record: InvestigationRecord, ownerId: string):
 
   const stmt = db.prepare(`
     INSERT INTO investigations (
-      id, owner_id, file_name, file_format, file_size_bytes, status, created_at,
+      id, owner_id, org_id, file_name, file_format, file_size_bytes, status, created_at,
       total_entries, error_count, critical_count, warning_count,
-      analysis_mode, probable_root_cause, confidence_level, payload_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      analysis_mode, probable_root_cause, confidence_level,
+      category, verified_root_cause, verified_by, verified_at,
+      approved_resolution, resolution_approved_by, resolution_approved_at, resolved_at,
+      payload_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       file_name = excluded.file_name,
       file_format = excluded.file_format,
@@ -186,8 +270,16 @@ export function saveInvestigation(record: InvestigationRecord, ownerId: string):
       analysis_mode = excluded.analysis_mode,
       probable_root_cause = excluded.probable_root_cause,
       confidence_level = excluded.confidence_level,
+      category = excluded.category,
+      verified_root_cause = COALESCE(excluded.verified_root_cause, investigations.verified_root_cause),
+      verified_by = COALESCE(excluded.verified_by, investigations.verified_by),
+      verified_at = COALESCE(excluded.verified_at, investigations.verified_at),
+      approved_resolution = COALESCE(excluded.approved_resolution, investigations.approved_resolution),
+      resolution_approved_by = COALESCE(excluded.resolution_approved_by, investigations.resolution_approved_by),
+      resolution_approved_at = COALESCE(excluded.resolution_approved_at, investigations.resolution_approved_at),
+      resolved_at = COALESCE(excluded.resolved_at, investigations.resolved_at),
       payload_json = excluded.payload_json
-    WHERE investigations.owner_id = excluded.owner_id
+    WHERE investigations.owner_id = excluded.owner_id AND investigations.org_id = excluded.org_id
   `);
 
   const errorCount = record.summary.severityCounts.ERROR;
@@ -198,6 +290,7 @@ export function saveInvestigation(record: InvestigationRecord, ownerId: string):
   stmt.run(
     record.id,
     ownerId,
+    orgId,
     record.fileName,
     record.fileFormat,
     record.fileSizeBytes,
@@ -210,27 +303,39 @@ export function saveInvestigation(record: InvestigationRecord, ownerId: string):
     record.rootCauseReport.mode,
     record.rootCauseReport.probableRootCause,
     record.rootCauseReport.confidence.level,
+    category,
+    compactRecord.knowledge?.verifiedRootCause ?? null,
+    compactRecord.knowledge?.verifiedBy ?? null,
+    compactRecord.knowledge?.verifiedAt ?? null,
+    compactRecord.knowledge?.approvedResolution ?? null,
+    compactRecord.knowledge?.resolutionApprovedBy ?? null,
+    compactRecord.knowledge?.resolutionApprovedAt ?? null,
+    resolvedAt,
     JSON.stringify(compactRecord)
   );
 }
 
 /**
- * Lists saved investigations belonging strictly to ownerId, sorted by newest first.
+ * Lists saved investigations belonging strictly to (ownerId, orgId), sorted by newest first.
  */
-export function listInvestigations(ownerId: string): InvestigationListItem[] {
+export function listInvestigations(
+  ownerId: string,
+  orgId: string = ownerId
+): InvestigationListItem[] {
   const db = getDb();
   const stmt = db.prepare(`
     SELECT
       id, file_name, file_format, file_size_bytes, status, created_at,
       total_entries, error_count, critical_count, warning_count,
-      analysis_mode, probable_root_cause, confidence_level
+      analysis_mode, probable_root_cause, confidence_level,
+      category, verified_root_cause, approved_resolution, resolved_at, payload_json
     FROM investigations
-    WHERE owner_id = ?
+    WHERE owner_id = ? AND org_id = ?
     ORDER BY created_at DESC
     LIMIT 100
   `);
 
-  const rows = stmt.all(ownerId) as Array<{
+  const rows = stmt.all(ownerId, orgId) as Array<{
     id: string;
     file_name: string;
     file_format: string;
@@ -244,23 +349,55 @@ export function listInvestigations(ownerId: string): InvestigationListItem[] {
     analysis_mode: 'gemini' | 'local-heuristic';
     probable_root_cause: string;
     confidence_level: 'High' | 'Medium' | 'Low';
+    category: IncidentCategory | null;
+    verified_root_cause: string | null;
+    approved_resolution: string | null;
+    resolved_at: string | null;
+    payload_json: string;
   }>;
 
-  return rows.map((r) => ({
-    id: r.id,
-    fileName: r.file_name,
-    fileFormat: r.file_format,
-    fileSizeBytes: r.file_size_bytes,
-    status: r.status ?? 'investigating',
-    createdAt: r.created_at,
-    totalEntries: r.total_entries,
-    errorCount: r.error_count,
-    criticalCount: r.critical_count,
-    warningCount: r.warning_count,
-    analysisMode: r.analysis_mode,
-    probableRootCause: r.probable_root_cause,
-    confidenceLevel: r.confidence_level,
-  }));
+  return rows.map((r) => {
+    let services: string[] = [];
+    let resolvedCategory: IncidentCategory = r.category ?? 'Uncategorized';
+    try {
+      const parsed = JSON.parse(r.payload_json) as Partial<InvestigationRecord>;
+      services = (parsed.summary?.services ?? [])
+        .map((s) => s.name)
+        .filter((s) => s && s !== 'unknown')
+        .slice(0, 8);
+      if ((!r.category || r.category === 'Uncategorized') && parsed.rootCauseReport) {
+        resolvedCategory = categorizeIncident({
+          fileName: r.file_name,
+          rootCauseReport: parsed.rootCauseReport,
+          errorClusters: parsed.errorClusters ?? [],
+          summary: parsed.summary as InvestigationRecord['summary'],
+          logEntries: parsed.logEntries ?? [],
+        });
+      }
+    } catch {
+      services = [];
+    }
+    return {
+      id: r.id,
+      fileName: r.file_name,
+      fileFormat: r.file_format,
+      fileSizeBytes: r.file_size_bytes,
+      status: r.status ?? 'investigating',
+      createdAt: r.created_at,
+      totalEntries: r.total_entries,
+      errorCount: r.error_count,
+      criticalCount: r.critical_count,
+      warningCount: r.warning_count,
+      analysisMode: r.analysis_mode,
+      probableRootCause: r.probable_root_cause,
+      confidenceLevel: r.confidence_level,
+      category: resolvedCategory,
+      verifiedRootCause: r.verified_root_cause ?? null,
+      approvedResolution: r.approved_resolution ?? null,
+      resolvedAt: r.resolved_at ?? null,
+      services,
+    };
+  });
 }
 
 interface StoredChatMeta {
@@ -272,23 +409,55 @@ interface StoredChatMeta {
 }
 
 /**
- * Retrieves a complete investigation record and its Q&A chat history by ID and ownerId.
+ * Retrieves a complete investigation record and its Q&A chat history by ID and (ownerId, orgId).
  */
 export function getInvestigationById(
   id: string,
-  ownerId: string
+  ownerId: string,
+  orgId: string = ownerId
 ): InvestigationRecord | null {
   const db = getDb();
-  const stmt = db.prepare(
-    `SELECT status, payload_json FROM investigations WHERE id = ? AND owner_id = ?`
-  );
-  const row = stmt.get(id, ownerId) as
-    | { status: InvestigationStatus | null; payload_json: string }
+  const stmt = db.prepare(`
+    SELECT
+      status, category, verified_root_cause, verified_by, verified_at,
+      approved_resolution, resolution_approved_by, resolution_approved_at,
+      resolved_at, payload_json
+    FROM investigations
+    WHERE id = ? AND owner_id = ? AND org_id = ?
+  `);
+  const row = stmt.get(id, ownerId, orgId) as
+    | {
+        status: InvestigationStatus | null;
+        category: IncidentCategory | null;
+        verified_root_cause: string | null;
+        verified_by: string | null;
+        verified_at: string | null;
+        approved_resolution: string | null;
+        resolution_approved_by: string | null;
+        resolution_approved_at: string | null;
+        resolved_at: string | null;
+        payload_json: string;
+      }
     | undefined;
   if (!row) return null;
 
   const parsed = JSON.parse(row.payload_json) as InvestigationRecord;
   parsed.status = row.status ?? parsed.status ?? 'investigating';
+  const category: IncidentCategory =
+    row.category && row.category !== 'Uncategorized'
+      ? row.category
+      : parsed.category ?? categorizeIncident(parsed);
+  parsed.category = category;
+  parsed.knowledge = {
+    category,
+    verifiedRootCause: row.verified_root_cause ?? null,
+    verifiedBy: row.verified_by ?? null,
+    verifiedAt: row.verified_at ?? null,
+    approvedResolution: row.approved_resolution ?? null,
+    resolutionApprovedBy: row.resolution_approved_by ?? null,
+    resolutionApprovedAt: row.resolution_approved_at ?? null,
+    resolvedAt: row.resolved_at ?? null,
+  };
 
   const chatStmt = db.prepare(`
     SELECT id, role, content, citations_json, mode, meta_json, created_at
@@ -419,24 +588,317 @@ export function findSimilarInvestigations(
 }
 
 /**
- * Updates investigation workflow status (open / investigating / resolved) scoped to ownerId.
+ * Returns lightweight fingerprint snapshots of all investigations owned by (ownerId, orgId)
+ * for multi-signal similarity comparison, regression detection, and analytics.
+ */
+export function listIncidentFingerprints(
+  ownerId: string,
+  orgId: string = ownerId
+): IncidentFingerprintSource[] {
+  const db = getDb();
+  const rows = db
+    .prepare(`
+      SELECT
+        status, category, verified_root_cause, approved_resolution, resolved_at, payload_json
+      FROM investigations
+      WHERE owner_id = ? AND org_id = ?
+      ORDER BY created_at DESC
+      LIMIT 150
+    `)
+    .all(ownerId, orgId) as Array<{
+    status: InvestigationStatus | null;
+    category: IncidentCategory | null;
+    verified_root_cause: string | null;
+    approved_resolution: string | null;
+    resolved_at: string | null;
+    payload_json: string;
+  }>;
+
+  const out: IncidentFingerprintSource[] = [];
+  for (const row of rows) {
+    try {
+      const rec = JSON.parse(row.payload_json) as InvestigationRecord;
+      rec.status = row.status ?? rec.status ?? 'investigating';
+      out.push(
+        extractFingerprintSource(rec, {
+          category:
+            row.category && row.category !== 'Uncategorized'
+              ? row.category
+              : undefined,
+          verifiedRootCause: row.verified_root_cause ?? null,
+          approvedResolution: row.approved_resolution ?? null,
+          resolvedAt: row.resolved_at ?? null,
+        })
+      );
+    } catch {
+      // Skip unreadable snapshot
+    }
+  }
+  return out;
+}
+
+/**
+ * Persists an engineer verification verdict ('confirmed' | 'related' | 'rejected')
+ * between two investigations that MUST both belong to (ownerId, orgId).
+ */
+export function saveMatchVerification(params: {
+  ownerId: string;
+  orgId?: string;
+  sourceInvestigationId: string;
+  targetInvestigationId: string;
+  verdict: MatchVerdict;
+  note?: string | null;
+  verifiedBy?: string | null;
+}): StoredMatchVerification | null {
+  const { ownerId, sourceInvestigationId, targetInvestigationId, verdict } = params;
+  const orgId = params.orgId ?? ownerId;
+  if (sourceInvestigationId === targetInvestigationId) return null;
+
+  const db = getDb();
+  const countRow = db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM investigations WHERE owner_id = ? AND org_id = ? AND id IN (?, ?)`
+    )
+    .get(ownerId, orgId, sourceInvestigationId, targetInvestigationId) as { c: number };
+  if (Number(countRow?.c ?? 0) !== 2) return null;
+
+  const verifiedAt = new Date().toISOString();
+  const cleanNote = params.note?.trim() ? params.note.trim().slice(0, 600) : null;
+  const cleanBy = params.verifiedBy?.trim() ? params.verifiedBy.trim().slice(0, 120) : null;
+
+  if (verdict === 'unverified') {
+    db.prepare(`
+      DELETE FROM incident_match_verifications
+      WHERE owner_id = ? AND org_id = ?
+        AND (
+          (source_investigation_id = ? AND target_investigation_id = ?) OR
+          (source_investigation_id = ? AND target_investigation_id = ?)
+        )
+    `).run(ownerId, orgId, sourceInvestigationId, targetInvestigationId, targetInvestigationId, sourceInvestigationId);
+    return {
+      sourceInvestigationId,
+      targetInvestigationId,
+      verdict: 'unverified',
+      note: null,
+      verifiedBy: null,
+      verifiedAt,
+    };
+  }
+
+  const id = `${sourceInvestigationId}::${targetInvestigationId}`;
+  db.prepare(`
+    INSERT INTO incident_match_verifications (
+      id, owner_id, org_id, source_investigation_id, target_investigation_id,
+      verdict, note, verified_by, verified_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(owner_id, org_id, source_investigation_id, target_investigation_id) DO UPDATE SET
+      verdict = excluded.verdict,
+      note = excluded.note,
+      verified_by = excluded.verified_by,
+      verified_at = excluded.verified_at
+  `).run(
+    id,
+    ownerId,
+    orgId,
+    sourceInvestigationId,
+    targetInvestigationId,
+    verdict,
+    cleanNote,
+    cleanBy,
+    verifiedAt
+  );
+
+  return {
+    sourceInvestigationId,
+    targetInvestigationId,
+    verdict,
+    note: cleanNote,
+    verifiedBy: cleanBy,
+    verifiedAt,
+  };
+}
+
+/**
+ * Lists all engineer match verifications strictly scoped to (ownerId, orgId).
+ */
+export function listMatchVerifications(
+  ownerId: string,
+  orgId: string = ownerId
+): StoredMatchVerification[] {
+  const db = getDb();
+  const rows = db
+    .prepare(`
+      SELECT
+        source_investigation_id, target_investigation_id, verdict, note, verified_by, verified_at
+      FROM incident_match_verifications
+      WHERE owner_id = ? AND org_id = ?
+      ORDER BY verified_at DESC
+    `)
+    .all(ownerId, orgId) as Array<{
+    source_investigation_id: string;
+    target_investigation_id: string;
+    verdict: MatchVerdict;
+    note: string | null;
+    verified_by: string | null;
+    verified_at: string;
+  }>;
+
+  return rows.map((r) => ({
+    sourceInvestigationId: r.source_investigation_id,
+    targetInvestigationId: r.target_investigation_id,
+    verdict: r.verdict,
+    note: r.note,
+    verifiedBy: r.verified_by,
+    verifiedAt: r.verified_at,
+  }));
+}
+
+/**
+ * Updates incident category, verified root cause, and/or approved resolution
+ * scoped strictly to (ownerId, orgId).
+ */
+export function updateInvestigationKnowledge(
+  id: string,
+  ownerId: string,
+  patch: {
+    category?: IncidentCategory;
+    verifiedRootCause?: string | null;
+    verifiedBy?: string | null;
+    approvedResolution?: string | null;
+    resolutionApprovedBy?: string | null;
+  },
+  orgId: string = ownerId
+): InvestigationRecord | null {
+  const existing = getInvestigationById(id, ownerId, orgId);
+  if (!existing) return null;
+
+  const now = new Date().toISOString();
+  const current: IncidentKnowledge = existing.knowledge ?? {
+    category: existing.category ?? 'Uncategorized',
+    verifiedRootCause: null,
+    verifiedBy: null,
+    verifiedAt: null,
+    approvedResolution: null,
+    resolutionApprovedBy: null,
+    resolutionApprovedAt: null,
+    resolvedAt: existing.status === 'resolved' ? existing.createdAt : null,
+  };
+
+  const nextCategory = patch.category ?? current.category;
+  const hasRootPatch = patch.verifiedRootCause !== undefined;
+  const cleanRoot = hasRootPatch
+    ? patch.verifiedRootCause?.trim()
+      ? patch.verifiedRootCause.trim().slice(0, 2000)
+      : null
+    : current.verifiedRootCause;
+  const nextVerifiedBy = hasRootPatch
+    ? cleanRoot
+      ? (patch.verifiedBy?.trim().slice(0, 120) || current.verifiedBy || 'Engineer')
+      : null
+    : current.verifiedBy;
+  const nextVerifiedAt = hasRootPatch ? (cleanRoot ? now : null) : current.verifiedAt;
+
+  const hasResPatch = patch.approvedResolution !== undefined;
+  const cleanRes = hasResPatch
+    ? patch.approvedResolution?.trim()
+      ? patch.approvedResolution.trim().slice(0, 3000)
+      : null
+    : current.approvedResolution;
+  const nextResBy = hasResPatch
+    ? cleanRes
+      ? (patch.resolutionApprovedBy?.trim().slice(0, 120) || current.resolutionApprovedBy || 'Engineer')
+      : null
+    : current.resolutionApprovedBy;
+  const nextResAt = hasResPatch ? (cleanRes ? now : null) : current.resolutionApprovedAt;
+
+  const nextKnowledge: IncidentKnowledge = {
+    ...current,
+    category: nextCategory,
+    verifiedRootCause: cleanRoot,
+    verifiedBy: nextVerifiedBy,
+    verifiedAt: nextVerifiedAt,
+    approvedResolution: cleanRes,
+    resolutionApprovedBy: nextResBy,
+    resolutionApprovedAt: nextResAt,
+  };
+
+  const db = getDb();
+  db.prepare(`
+    UPDATE investigations SET
+      category = ?,
+      verified_root_cause = ?,
+      verified_by = ?,
+      verified_at = ?,
+      approved_resolution = ?,
+      resolution_approved_by = ?,
+      resolution_approved_at = ?
+    WHERE id = ? AND owner_id = ? AND org_id = ?
+  `).run(
+    nextCategory,
+    cleanRoot,
+    nextVerifiedBy,
+    nextVerifiedAt,
+    cleanRes,
+    nextResBy,
+    nextResAt,
+    id,
+    ownerId,
+    orgId
+  );
+
+  return {
+    ...existing,
+    category: nextCategory,
+    knowledge: nextKnowledge,
+  };
+}
+
+/**
+ * Updates investigation workflow status (open / investigating / resolved) scoped to (ownerId, orgId).
+ * Records resolved_at timestamp when transitioned to resolved.
  */
 export function updateInvestigationStatus(
   id: string,
   ownerId: string,
-  status: InvestigationStatus
+  status: InvestigationStatus,
+  orgId: string = ownerId
 ): InvestigationRecord | null {
-  const existing = getInvestigationById(id, ownerId);
+  const existing = getInvestigationById(id, ownerId, orgId);
   if (!existing) return null;
 
-  const updated: InvestigationRecord = { ...existing, status };
+  const resolvedAt =
+    status === 'resolved'
+      ? existing.knowledge?.resolvedAt ?? new Date().toISOString()
+      : null;
+
+  const updatedKnowledge: IncidentKnowledge = {
+    ...(existing.knowledge ?? {
+      category: existing.category ?? 'Uncategorized',
+      verifiedRootCause: null,
+      verifiedBy: null,
+      verifiedAt: null,
+      approvedResolution: null,
+      resolutionApprovedBy: null,
+      resolutionApprovedAt: null,
+      resolvedAt: null,
+    }),
+    resolvedAt,
+  };
+
+  const updated: InvestigationRecord = {
+    ...existing,
+    status,
+    knowledge: updatedKnowledge,
+  };
   const db = getDb();
   const stmt = db.prepare(
-    `UPDATE investigations SET status = ?, payload_json = ? WHERE id = ? AND owner_id = ?`
+    `UPDATE investigations SET status = ?, resolved_at = ?, payload_json = ? WHERE id = ? AND owner_id = ? AND org_id = ?`
   );
   const { stored, compactedFromCount } = compactEntriesForStorage(updated.logEntries);
   const compact: InvestigationRecord = {
     ...updated,
+    similarIncidents: undefined,
+    reconstructedTimeline: undefined,
     summary: {
       ...updated.summary,
       storedEntryCount: stored.length,
@@ -445,7 +907,7 @@ export function updateInvestigationStatus(
     logEntries: stored,
     chatMessages: [],
   };
-  stmt.run(status, JSON.stringify(compact), id, ownerId);
+  stmt.run(status, resolvedAt, JSON.stringify(compact), id, ownerId, orgId);
   return updated;
 }
 

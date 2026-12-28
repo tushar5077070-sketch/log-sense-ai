@@ -324,6 +324,8 @@ function extractErrorCode(text: string, explicitCode?: unknown): string | null {
   if (typeof explicitCode === 'number' && Number.isFinite(explicitCode)) {
     return String(explicitCode);
   }
+  const kvCodeMatch = text.match(/\b(?:error_code|errorCode|err_code)=["']?([A-Za-z0-9_.:-]{2,48})["']?/);
+  if (kvCodeMatch) return kvCodeMatch[1];
   const errClassMatch = text.match(
     /\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|EPIPE|EADDRINUSE|OOMKiller|CrashLoopBackOff|SQLSTATE\[[0-9A-Z]+\]|TypeError|ReferenceError|RangeError|SyntaxError|ValueError|KeyError|NullPointerException|TimeoutException|ConnectionAcquireTimeoutError|SQLException|RuntimeError)\b/
   );

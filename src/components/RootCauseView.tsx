@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type {
   ChatMessage,
+  IncidentCategory,
   InvestigationRecord,
   InvestigationStatus,
   LogLevel,
@@ -20,6 +21,7 @@ import { formatInvestigationSummary } from '../lib/clipboard';
 import { AssistantMessageCard, buildStarterQuestions } from './AssistantMessageCard';
 import { CausalityMap } from './CausalityMap';
 import { ErrorTrendChart, SeverityDistributionChart } from './Charts';
+import { RelatedIncidentsPanel } from './RelatedIncidentsPanel';
 import { CopyButton } from './ui/CopyButton';
 import {
   EmptyState,
@@ -39,6 +41,15 @@ interface RootCauseViewProps {
   onSendQuestion: (question: string) => void;
   onClearChat?: () => void;
   onOpenInvestigation?: (id: string) => void;
+  savingKnowledge?: boolean;
+  onSaveKnowledge?: (patch: {
+    category: IncidentCategory;
+    verifiedRootCause: string | null;
+    verifiedBy: string | null;
+    approvedResolution: string | null;
+    resolutionApprovedBy: string | null;
+  }) => void;
+  onCompareMatch?: (targetId: string) => void;
   onInspectLine: (lineNumber: number) => void;
   onOpenExplorerWithLevel?: (level: 'ALL' | LogLevel) => void;
   onOpenAssistantDrawer: () => void;
@@ -107,6 +118,9 @@ export function RootCauseView({
   onClearChat,
   onInspectLine,
   onOpenInvestigation,
+  savingKnowledge = false,
+  onSaveKnowledge,
+  onCompareMatch,
   onOpenExplorerWithLevel,
   onOpenAssistantDrawer,
   onNavigateUpload,
@@ -234,6 +248,17 @@ export function RootCauseView({
           <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
           <span>{rca.notice}</span>
         </div>
+      )}
+
+      {/* Historical Incident Intelligence: Regression alerts, Verified Knowledge & Related Matches */}
+      {onSaveKnowledge && onCompareMatch && onOpenInvestigation && (
+        <RelatedIncidentsPanel
+          investigation={investigation}
+          savingKnowledge={savingKnowledge}
+          onSaveKnowledge={onSaveKnowledge}
+          onCompareMatch={onCompareMatch}
+          onOpenInvestigation={onOpenInvestigation}
+        />
       )}
 
       {/* Probable Root Cause */}

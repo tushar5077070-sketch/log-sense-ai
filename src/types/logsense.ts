@@ -456,6 +456,153 @@ export interface WorkspaceSettings {
   showNormalizedTemplates: boolean;
 }
 
+export type IncidentCategory =
+  | 'Database'
+  | 'Memory & Performance'
+  | 'Network & Connectivity'
+  | 'Authentication & Security'
+  | 'Configuration'
+  | 'Dependency / Timeout'
+  | 'Resource Exhaustion'
+  | 'Application Error'
+  | 'Uncategorized';
+
+export type MatchVerdict = 'unverified' | 'confirmed' | 'related' | 'rejected';
+
+export interface IncidentKnowledge {
+  category: IncidentCategory;
+  verifiedRootCause: string | null;
+  verifiedBy: string | null;
+  verifiedAt: string | null;
+  approvedResolution: string | null;
+  resolutionApprovedBy: string | null;
+  resolutionApprovedAt: string | null;
+  resolvedAt: string | null;
+}
+
+export interface SimilaritySignalBreakdown {
+  templateScore: number;
+  errorCodeScore: number;
+  serviceScore: number;
+  signatureScore: number;
+  compositeScore: number;
+}
+
+export interface HistoricalIncidentMatch {
+  targetId: string;
+  fileName: string;
+  createdAt: string;
+  status: InvestigationStatus;
+  category: IncidentCategory;
+  errorCount: number;
+  criticalCount: number;
+  warningCount: number;
+  probableRootCause: string;
+  verifiedRootCause: string | null;
+  approvedResolution: string | null;
+  resolvedAt: string | null;
+  confidenceLabel: 'Strong match (verify)' | 'Potential match' | 'Weak resemblance';
+  signals: SimilaritySignalBreakdown;
+  sharedTemplates: string[];
+  sharedErrorCodes: string[];
+  sharedServices: string[];
+  divergenceNotes: string[];
+  isRegression: boolean;
+  verdict: MatchVerdict;
+  verificationNote: string | null;
+  verifiedBy: string | null;
+  verifiedAt: string | null;
+}
+
+export interface IncidentComparison {
+  source: {
+    id: string;
+    fileName: string;
+    createdAt: string;
+    status: InvestigationStatus;
+    category: IncidentCategory;
+    totalEntries: number;
+    errorCount: number;
+    criticalCount: number;
+    warningCount: number;
+    durationLabel: string;
+    probableRootCause: string;
+    verifiedRootCause: string | null;
+    approvedResolution: string | null;
+    services: string[];
+    errorCodes: string[];
+  };
+  target: {
+    id: string;
+    fileName: string;
+    createdAt: string;
+    status: InvestigationStatus;
+    category: IncidentCategory;
+    totalEntries: number;
+    errorCount: number;
+    criticalCount: number;
+    warningCount: number;
+    durationLabel: string;
+    probableRootCause: string;
+    verifiedRootCause: string | null;
+    approvedResolution: string | null;
+    resolvedAt: string | null;
+    services: string[];
+    errorCodes: string[];
+  };
+  match: HistoricalIncidentMatch;
+  sharedTemplates: string[];
+  onlyInSourceTemplates: string[];
+  onlyInTargetTemplates: string[];
+  onlyInSourceServices: string[];
+  onlyInTargetServices: string[];
+  onlyInSourceCodes: string[];
+  onlyInTargetCodes: string[];
+  cautionNote: string;
+}
+
+export interface RecurringErrorSummary {
+  template: string;
+  incidentCount: number;
+  totalOccurrences: number;
+  services: string[];
+  categories: IncidentCategory[];
+  hasApprovedResolution: boolean;
+  sampleInvestigationIds: string[];
+  lastSeenAt: string;
+}
+
+export interface HistoricalAnalytics {
+  totalInvestigations: number;
+  openCount: number;
+  investigatingCount: number;
+  resolvedCount: number;
+  verifiedRootCauseCount: number;
+  approvedResolutionCount: number;
+  confirmedMatchCount: number;
+  potentialRegressionCount: number;
+  avgResolutionHours: number | null;
+  byCategory: Array<{
+    category: IncidentCategory;
+    count: number;
+    resolvedCount: number;
+    errorCount: number;
+    criticalCount: number;
+  }>;
+  topRecurringErrors: RecurringErrorSummary[];
+  topServices: Array<{
+    service: string;
+    incidentCount: number;
+    totalErrors: number;
+  }>;
+  timelineByDay: Array<{
+    date: string;
+    total: number;
+    resolved: number;
+    critical: number;
+  }>;
+}
+
 export interface InvestigationRecord {
   id: string;
   fileName: string;
@@ -463,6 +610,9 @@ export interface InvestigationRecord {
   fileSizeBytes: number;
   status: InvestigationStatus;
   createdAt: string;
+  category?: IncidentCategory;
+  knowledge?: IncidentKnowledge;
+  similarIncidents?: HistoricalIncidentMatch[];
   summary: LogSummaryStats;
   timeSeries: TimeSeriesBucket[];
   errorClusters: ErrorCluster[];
@@ -490,6 +640,14 @@ export interface InvestigationListItem {
   analysisMode: 'gemini' | 'local-heuristic';
   probableRootCause: string;
   confidenceLevel: 'High' | 'Medium' | 'Low';
+  category?: IncidentCategory;
+  verifiedRootCause?: string | null;
+  approvedResolution?: string | null;
+  resolvedAt?: string | null;
+  services?: string[];
+  isRegression?: boolean;
+  regressionOfId?: string | null;
+  regressionOfFileName?: string | null;
 }
 
 export interface SampleLogMeta {
