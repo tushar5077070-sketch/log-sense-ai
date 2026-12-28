@@ -319,6 +319,135 @@ export interface CausalityGraph {
   disclaimer: string;
 }
 
+export type TimelineHighlightKind =
+  | 'earliest-warning'
+  | 'earliest-failure'
+  | 'critical-onset'
+  | 'cascade-origin'
+  | 'cascade-impact'
+  | 'anomaly-spike'
+  | 'stack-trace'
+  | 'recovery-signal'
+  | 'out-of-order'
+  | 'missing-timestamp';
+
+export type TimelineEvidenceTier =
+  | 'shared-trace'
+  | 'shared-error-code'
+  | 'same-service-sequence'
+  | 'temporal-proximity';
+
+export interface TimelineMilestoneRef {
+  eventId: string;
+  lineNumber: number;
+  timestampUtc: string | null;
+  level: LogLevel;
+  service: string;
+  message: string;
+}
+
+export interface TimelineRelationship {
+  id: string;
+  sourceEventId: string;
+  targetEventId: string;
+  sourceLineNumber: number;
+  targetLineNumber: number;
+  evidenceTier: TimelineEvidenceTier;
+  isStrongEvidence: boolean;
+  label: string;
+  deltaMs: number | null;
+  rationale: string;
+}
+
+export interface TimelineCascadeStep {
+  eventId: string;
+  lineNumber: number;
+  timestampUtc: string | null;
+  service: string;
+  level: LogLevel;
+  summary: string;
+  deltaMsFromPrev: number | null;
+  linkEvidence: TimelineEvidenceTier | 'origin';
+}
+
+export interface TimelineCascadeChain {
+  id: string;
+  title: string;
+  evidenceStrength: 'strong' | 'moderate' | 'hypothesis';
+  services: string[];
+  totalSpanMs: number | null;
+  steps: TimelineCascadeStep[];
+  explanation: string;
+}
+
+export interface TimelineEventNode {
+  id: string;
+  order: number;
+  timestampUtc: string | null;
+  endTimestampUtc: string | null;
+  timestampMs: number | null;
+  endTimestampMs: number | null;
+  deltaFromPrevMs: number | null;
+  hasMissingTimestamp: boolean;
+  isOutOfOrder: boolean;
+  level: LogLevel;
+  severityCategory: SeverityCategory;
+  service: string;
+  servicesInvolved: string[];
+  title: string;
+  summary: string;
+  groupReason: 'single' | 'same-trace' | 'recurring-pattern' | 'healthy-burst';
+  entryCount: number;
+  lineNumbers: number[];
+  firstLineNumber: number;
+  lastLineNumber: number;
+  traceIds: string[];
+  errorCodes: string[];
+  hasStackTrace: boolean;
+  highlights: TimelineHighlightKind[];
+  importanceScore: number;
+  importanceReason?: string;
+  originalEntries: ParsedLogEntry[];
+}
+
+export interface TimelineTimestampStats {
+  totalEntries: number;
+  normalizedCount: number;
+  missingCount: number;
+  outOfOrderCount: number;
+  coveragePercent: number;
+  spanStartUtc: string | null;
+  spanEndUtc: string | null;
+  spanDurationMs: number | null;
+  spanLabel: string;
+}
+
+export interface TimelineDataQualityGap {
+  id: string;
+  severity: 'high' | 'warning' | 'info';
+  title: string;
+  detail: string;
+  affectedCount: number;
+  sampleLines: number[];
+}
+
+export interface ReconstructedTimeline {
+  generatedAt: string;
+  disclaimer: string;
+  timestampStats: TimelineTimestampStats;
+  earliestWarning: TimelineMilestoneRef | null;
+  earliestFailure: TimelineMilestoneRef | null;
+  peakCritical: TimelineMilestoneRef | null;
+  events: TimelineEventNode[];
+  totalEventCount: number;
+  groupedFromEntryCount: number;
+  relationships: TimelineRelationship[];
+  cascades: TimelineCascadeChain[];
+  dataQualityGaps: TimelineDataQualityGap[];
+  isCompacted?: boolean;
+  omittedHealthyEntryCount?: number;
+}
+
 export interface WorkspaceSettings {
   theme: 'dark' | 'light';
   defaultAnalysisMode: 'auto' | 'local';
@@ -340,6 +469,7 @@ export interface InvestigationRecord {
   anomalies: AnomalySpike[];
   correlationChains: CorrelationChain[];
   causalityGraph?: CausalityGraph;
+  reconstructedTimeline?: ReconstructedTimeline;
   redaction: RedactionSummary;
   rootCauseReport: RootCauseReport;
   logEntries: ParsedLogEntry[];

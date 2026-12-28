@@ -41,6 +41,12 @@ import {
 import { buildInvestigationPdfBuffer } from './server/modules/reportGenerator.ts';
 import { listSampleLogs, readSampleLogContent } from './server/modules/sampleLogs.ts';
 import { redactText } from './server/modules/secretRedactor.ts';
+import {
+  formatTimelineAsCsv,
+  formatTimelineAsJson,
+  formatTimelineAsMarkdown,
+  reconstructIncidentTimeline,
+} from './src/lib/timelineReconstructor.ts';
 
 dotenv.config();
 
@@ -296,7 +302,10 @@ async function runFullAnalysisPipeline(params: {
 
   saveInvestigation(record, ownerId);
 
-  return record;
+  return {
+    ...record,
+    reconstructedTimeline: reconstructIncidentTimeline(record.logEntries, record.anomalies),
+  };
 }
 
 function formatApiError(err: unknown): { status: number; message: string } {
@@ -515,6 +524,12 @@ async function startServer() {
           record.correlationChains
         );
       }
+      if (!record.reconstructedTimeline) {
+        record.reconstructedTimeline = reconstructIncidentTimeline(
+          record.logEntries,
+          record.anomalies
+        );
+      }
       res.json({ investigation: record });
     } catch (err) {
       const formatted = formatApiError(err);
@@ -686,6 +701,59 @@ async function startServer() {
     }
   });
 
+  app.get('/api/investigations/:id/timeline', (req: Request, res: Response) => {
+    try {
+      const record = getInvestigationById(
+        String(req.params.id),
+        getRequestSessionId(req)
+      );
+      if (!record) {
+        res.status(404).json({ error: 'Investigation not found.' });
+        return;
+      }
+      const timeline =
+        record.reconstructedTimeline ??
+        reconstructIncidentTimeline(record.logEntries, record.anomalies);
+      const rawFormat = String(req.query.format ?? 'json').toLowerCase();
+      const safeDownloadName = record.fileName.replace(/[^A-Za-z0-9_.-]/g, '_');
+
+      if (rawFormat === 'csv') {
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="LogSense_Timeline_${safeDownloadName}.csv"`
+        );
+        res.send(formatTimelineAsCsv(timeline, record.fileName));
+        return;
+      }
+
+      if (rawFormat === 'md' || rawFormat === 'markdown') {
+        res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="LogSense_Timeline_${safeDownloadName}.md"`
+        );
+        res.send(formatTimelineAsMarkdown(timeline, record.fileName));
+        return;
+      }
+
+      if (rawFormat !== 'json') {
+        res.status(400).json({ error: 'Unsupported export format. Use json, csv, or md.' });
+        return;
+      }
+
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="LogSense_Timeline_${safeDownloadName}.json"`
+      );
+      res.send(formatTimelineAsJson(timeline, record.fileName));
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
   app.get('/api/investigations/:id/report.pdf', async (req: Request, res: Response) => {
     try {
       const record = getInvestigationById(
@@ -695,6 +763,12 @@ async function startServer() {
       if (!record) {
         res.status(404).json({ error: 'Investigation not found.' });
         return;
+      }
+      if (!record.reconstructedTimeline) {
+        record.reconstructedTimeline = reconstructIncidentTimeline(
+          record.logEntries,
+          record.anomalies
+        );
       }
       const pdfBuffer = await buildInvestigationPdfBuffer(record);
       const safeDownloadName = record.fileName.replace(/[^A-Za-z0-9_.-]/g, '_');

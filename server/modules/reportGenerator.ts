@@ -318,6 +318,50 @@ export function buildInvestigationPdfBuffer(
       doc.font('Helvetica').fontSize(10).fillColor('#1E293B');
     }
 
+    // 9b. Reconstructed Incident Timeline
+    if (record.reconstructedTimeline && record.reconstructedTimeline.events.length > 0) {
+      const tl = record.reconstructedTimeline;
+      addSectionHeading('9b. Reconstructed Incident Timeline');
+      doc.text(
+        `Timestamp coverage: ${tl.timestampStats.coveragePercent}% (${tl.timestampStats.normalizedCount}/${tl.timestampStats.totalEntries} normalized) · Span: ${tl.timestampStats.spanLabel} · Out-of-order: ${tl.timestampStats.outOfOrderCount}`
+      );
+      if (tl.earliestWarning) {
+        doc.text(
+          `Earliest Warning: L${tl.earliestWarning.lineNumber} (${tl.earliestWarning.service}) @ ${tl.earliestWarning.timestampUtc ?? 'no timestamp'} — ${tl.earliestWarning.message}`
+        );
+      }
+      if (tl.earliestFailure) {
+        doc.text(
+          `Earliest Failure: L${tl.earliestFailure.lineNumber} [${tl.earliestFailure.level}] (${tl.earliestFailure.service}) @ ${tl.earliestFailure.timestampUtc ?? 'no timestamp'} — ${tl.earliestFailure.message}`
+        );
+      }
+      if (tl.cascades.length > 0) {
+        doc.moveDown(0.25);
+        doc.font('Helvetica-Bold').text('Potential Cascading Failures:');
+        doc.font('Helvetica');
+        tl.cascades.slice(0, 3).forEach((c) => {
+          doc.text(`• ${c.title} (${c.evidenceStrength}): ${c.explanation}`);
+        });
+      }
+      doc.moveDown(0.25);
+      tl.events.slice(0, 12).forEach((ev) => {
+        const ref =
+          ev.entryCount > 1
+            ? `L${ev.firstLineNumber}-L${ev.lastLineNumber} (x${ev.entryCount})`
+            : `L${ev.firstLineNumber}`;
+        doc.text(
+          `• ${ev.timestampUtc ?? 'NO_TIMESTAMP'} | ${ref} | ${ev.level} (${ev.service}) — ${ev.title}`
+        );
+      });
+      doc.moveDown(0.25);
+      doc
+        .font('Helvetica-Oblique')
+        .fontSize(9)
+        .fillColor('#475569')
+        .text(tl.disclaimer);
+      doc.font('Helvetica').fontSize(10).fillColor('#1E293B');
+    }
+
     addSectionHeading('10. Investigation Conclusion');
     doc.text(
       `Status: ${record.status.toUpperCase()} | Diagnosis: ${(report.diagnosisStatus ?? 'probable').toUpperCase()} | Confidence: ${report.confidence.level} (${report.confidence.score}%)`

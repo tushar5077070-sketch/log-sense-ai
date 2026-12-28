@@ -30,6 +30,12 @@ import {
   verifyAndGroundReport,
 } from '../server/modules/rootCauseEngine.ts';
 import { redactLines, sanitizeForPromptEvidence } from '../server/modules/secretRedactor.ts';
+import {
+  formatTimelineAsCsv,
+  formatTimelineAsJson,
+  formatTimelineAsMarkdown,
+  reconstructIncidentTimeline,
+} from '../src/lib/timelineReconstructor.ts';
 import type { InvestigationRecord } from '../src/types/logsense.ts';
 
 test('secretRedactor scrubs DB passwords, Bearer JWTs, API keys, and JSON credentials while keeping valid JSON', () => {
@@ -847,4 +853,90 @@ test('answerLogQuestion handles first-failure, recurrence, unanswerable topics, 
   assert.equal(followUp.answerable, true);
   assert.ok(followUp.citations.length >= 1);
   assert.ok(followUp.suggestedFollowUps.length >= 1);
+});
+
+test('reconstructIncidentTimeline normalizes out-of-order timestamps, separates untimed rows, detects earliest warning/failure, groups events, and builds cascades', () => {
+  const raw = [
+    // Out-of-order entries with shared trace_id and error code across 3 services
+    '2026-09-01T12:00:05Z ERROR [orders-api] Upstream database timeout trace_id=tr-cas-01 error_code=DB_TIMEOUT',
+    '2026-09-01T12:00:01Z WARNING [db-pool] Pool saturation 92% trace_id=tr-cas-01',
+    '2026-09-01T12:00:03Z ERROR [db-pool] Connection acquire timed out trace_id=tr-cas-01 error_code=DB_TIMEOUT',
+    '2026-09-01T12:00:04Z ERROR [db-pool] Connection acquire timed out trace_id=tr-cas-01 error_code=DB_TIMEOUT',
+    '2026-09-01T12:00:07Z CRITICAL [gateway] 503 Service Unavailable calling orders-api trace_id=tr-cas-01',
+    // Untimed line (must NOT receive a fabricated timestamp)
+    'Unstructured line without any timestamp metadata',
+  ].join('\n');
+
+  const parsed = parseLogContent(raw, 'cascade_test.log');
+  const { timeSeries } = analyzeLogMetrics(
+    parsed.entries,
+    parsed.totalRawLines,
+    parsed.malformedLineCount,
+    { formatDetection: parsed.formatDetection }
+  );
+  const anomalies = detectFrequencyAnomalies(timeSeries, parsed.entries);
+  const tl = reconstructIncidentTimeline(parsed.entries, anomalies);
+
+  // 1. Normalization & out-of-order detection
+  assert.equal(tl.timestampStats.totalEntries, 6);
+  assert.equal(tl.timestampStats.normalizedCount, 5);
+  assert.equal(tl.timestampStats.missingCount, 1);
+  assert.ok(tl.timestampStats.outOfOrderCount >= 1);
+  assert.equal(tl.timestampStats.spanDurationMs, 6000);
+  assert.match(tl.disclaimer, /does not prove causation/i);
+
+  // 2. Earliest warning, earliest failure, and peak critical (ordered by normalized time, NOT raw line order!)
+  assert.equal(tl.earliestWarning?.lineNumber, 2);
+  assert.equal(tl.earliestWarning?.service, 'db-pool');
+  assert.equal(tl.earliestFailure?.lineNumber, 3);
+  assert.equal(tl.peakCritical?.lineNumber, 5);
+  assert.equal(tl.peakCritical?.service, 'gateway');
+
+  // 3. Grouping preserves 100% of original entries
+  const preservedCount = tl.events.reduce((sum, ev) => sum + ev.originalEntries.length, 0);
+  assert.equal(preservedCount, 6);
+  const groupedDbError = tl.events.find(
+    (e) => e.service === 'db-pool' && e.level === 'ERROR'
+  );
+  assert.ok(groupedDbError && groupedDbError.entryCount === 2);
+
+  // 4. Untimed entry flagged explicitly without fabricated timestamp
+  const untimedEvent = tl.events.find((e) => e.hasMissingTimestamp);
+  assert.ok(untimedEvent);
+  assert.equal(untimedEvent.timestampUtc, null);
+  assert.ok(untimedEvent.highlights.includes('missing-timestamp'));
+
+  // 5. Evidence-backed relationships & potential cascading failure chain
+  assert.ok(tl.relationships.some((r) => r.evidenceTier === 'shared-trace' && r.isStrongEvidence));
+  assert.ok(tl.cascades.length >= 1);
+  assert.equal(tl.cascades[0].evidenceStrength, 'strong');
+  assert.ok(tl.cascades[0].services.length >= 2);
+
+  // 6. Data quality gaps surfaced honestly
+  assert.ok(tl.dataQualityGaps.some((g) => g.id === 'gap-missing-timestamps'));
+  assert.ok(tl.dataQualityGaps.some((g) => g.id === 'gap-out-of-order'));
+});
+
+test('timeline exporters generate valid JSON, safe CSV (formula-injection neutralized), and Markdown', () => {
+  const raw = [
+    '2026-10-01T08:00:00Z WARNING [worker] =cmd|"/c calc"!A0 queue spike detected',
+    '2026-10-01T08:00:02Z ERROR [worker] Job failed after retry',
+  ].join('\n');
+  const parsed = parseLogContent(raw, 'export_test.log');
+  const tl = reconstructIncidentTimeline(parsed.entries);
+
+  const jsonStr = formatTimelineAsJson(tl, 'export_test.log');
+  const parsedJson = JSON.parse(jsonStr);
+  assert.equal(parsedJson.fileName, 'export_test.log');
+  assert.equal(parsedJson.events.length, 2);
+  assert.ok(parsedJson.events[0].rawLines.length === 1);
+
+  const md = formatTimelineAsMarkdown(tl, 'export_test.log');
+  assert.match(md, /Incident Timeline Reconstruction/);
+  assert.match(md, /does not prove causation/i);
+  assert.match(md, /Earliest warning/);
+
+  const csv = formatTimelineAsCsv(tl, 'export_test.log');
+  assert.equal(csv.includes('"=cmd'), false, 'CSV cells starting with = must be formula-neutralized');
+  assert.ok(csv.includes('"\'=cmd'), 'Expected leading single quote neutralizing formula prefix');
 });

@@ -1,14 +1,23 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   ArrowRight,
+  Bot,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   FileText,
+  GitBranch,
+  Link2,
   Search,
   ShieldAlert,
   ShieldCheck,
   X,
 } from 'lucide-react';
+import {
+  formatDurationMs,
+  reconstructIncidentTimeline,
+} from '../lib/timelineReconstructor';
 import type {
   InvestigationListItem,
   InvestigationRecord,
@@ -17,11 +26,21 @@ import type {
   ParsedLogEntry,
   SampleLogMeta,
   TimeSeriesBucket,
+  TimelineEventNode,
+  TimelineRelationship,
   WorkspaceSettings,
 } from '../types/logsense';
 import { ErrorTrendChart } from './Charts';
 import { EventContextPanel } from './EventContextPanel';
 import { DashboardSkeleton } from './Skeletons';
+import {
+  EVIDENCE_TIER_META,
+  HIGHLIGHT_LABELS,
+  TimelineCascadesCard,
+  TimelineExportMenu,
+  TimelineInsightsStrip,
+  TimelineQualityGapsCard,
+} from './TimelineReconstructionPanel';
 import {
   EmptyState,
   MetricCard,
@@ -52,9 +71,10 @@ interface TimelineViewProps {
   onNotify?: (variant: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
-type TimelineFilter = 'KEY' | 'ALL' | 'CRITICAL' | 'ERROR' | 'WARNING' | 'INFO';
+type TimelineFilter = 'KEY' | 'HIGHLIGHTS' | 'ALL' | 'CRITICAL' | 'ERROR' | 'WARNING' | 'UNTIMED';
+type TimelineViewMode = 'reconstructed' | 'raw';
 
-const INITIAL_RENDER_CAP = 120;
+const INITIAL_RENDER_CAP = 100;
 
 function formatTime(ts: string | null, mode: 'utc' | 'local'): string {
   if (!ts) return '—';
@@ -89,6 +109,10 @@ function matchesBucket(entry: ParsedLogEntry, bucket: TimeSeriesBucket): boolean
   return true;
 }
 
+function nodeMatchesBucket(node: TimelineEventNode, bucket: TimeSeriesBucket): boolean {
+  return node.originalEntries.some((entry) => matchesBucket(entry, bucket));
+}
+
 export function TimelineView({
   investigation,
   history,
@@ -110,19 +134,38 @@ export function TimelineView({
   onAskAiAboutEvent,
   onNotify,
 }: TimelineViewProps) {
+  const [viewMode, setViewMode] = useState<TimelineViewMode>('reconstructed');
   const [filterMode, setFilterMode] = useState<TimelineFilter>('KEY');
   const [serviceFilter, setServiceFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeBucket, setActiveBucket] = useState<TimeSeriesBucket | null>(initialBucket);
   const [visibleLimit, setVisibleLimit] = useState(INITIAL_RENDER_CAP);
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const rowRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
+  const nodeRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
+  const timeline = useMemo(() => {
+    if (!investigation) return null;
+    return (
+      investigation.reconstructedTimeline ??
+      reconstructIncidentTimeline(investigation.logEntries, investigation.anomalies)
+    );
+  }, [investigation]);
+
+  // Reset filters and auto-expand the earliest failure on investigation load
   useEffect(() => {
     setFilterMode('KEY');
     setServiceFilter('ALL');
     setSearchQuery('');
     setActiveBucket(null);
     setVisibleLimit(INITIAL_RENDER_CAP);
+    if (timeline?.earliestFailure) {
+      setExpandedIds(new Set([timeline.earliestFailure.eventId]));
+    } else if (timeline?.earliestWarning) {
+      setExpandedIds(new Set([timeline.earliestWarning.eventId]));
+    } else {
+      setExpandedIds(new Set());
+    }
   }, [investigation?.id]);
 
   useEffect(() => {
@@ -135,9 +178,8 @@ export function TimelineView({
 
   useEffect(() => {
     setVisibleLimit(INITIAL_RENDER_CAP);
-  }, [filterMode, serviceFilter, searchQuery, activeBucket]);
+  }, [filterMode, serviceFilter, searchQuery, activeBucket, viewMode]);
 
-  // Only handle Escape when the AI Assistant drawer isn't open above this view
   useEffect(() => {
     if (selectedEventLine === null || assistantOpen) return;
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
@@ -149,12 +191,94 @@ export function TimelineView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [selectedEventLine, assistantOpen, onSelectEventLine]);
 
-  const timelineEvents = useMemo(() => {
+  // Relationship lookup maps by eventId for instant inline badges
+  const relationsByEvent = useMemo(() => {
+    const incoming = new Map<string, TimelineRelationship[]>();
+    const outgoing = new Map<string, TimelineRelationship[]>();
+    if (!timeline) return { incoming, outgoing };
+    for (const rel of timeline.relationships) {
+      const inList = incoming.get(rel.targetEventId) ?? [];
+      inList.push(rel);
+      incoming.set(rel.targetEventId, inList);
+      const outList = outgoing.get(rel.sourceEventId) ?? [];
+      outList.push(rel);
+      outgoing.set(rel.sourceEventId, outList);
+    }
+    return { incoming, outgoing };
+  }, [timeline]);
+
+  const filteredNodes = useMemo(() => {
+    if (!timeline) return [];
+    const q = searchQuery.trim().toLowerCase();
+
+    const filtered = timeline.events.filter((node) => {
+      if (filterMode === 'KEY') {
+        if (
+          node.level !== 'FATAL' &&
+          node.level !== 'CRITICAL' &&
+          node.level !== 'ERROR' &&
+          node.level !== 'WARNING' &&
+          !node.highlights.includes('recovery-signal')
+        ) {
+          return false;
+        }
+      } else if (filterMode === 'HIGHLIGHTS') {
+        if (
+          !node.highlights.some((h) =>
+            [
+              'earliest-warning',
+              'earliest-failure',
+              'critical-onset',
+              'cascade-origin',
+              'cascade-impact',
+              'anomaly-spike',
+              'recovery-signal',
+            ].includes(h)
+          )
+        ) {
+          return false;
+        }
+      } else if (filterMode === 'CRITICAL') {
+        if (node.level !== 'CRITICAL' && node.level !== 'FATAL') return false;
+      } else if (filterMode === 'ERROR') {
+        if (node.level !== 'ERROR') return false;
+      } else if (filterMode === 'WARNING') {
+        if (node.level !== 'WARNING') return false;
+      } else if (filterMode === 'UNTIMED') {
+        if (!node.hasMissingTimestamp) return false;
+      }
+
+      if (serviceFilter !== 'ALL' && !node.servicesInvolved.includes(serviceFilter)) {
+        return false;
+      }
+      if (activeBucket && !nodeMatchesBucket(node, activeBucket)) return false;
+
+      if (q) {
+        const hay = `${node.service} ${node.level} ${node.title} ${node.summary} ${node.traceIds.join(' ')} ${node.errorCodes.join(' ')} ${node.lineNumbers.join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (
+      filterMode === 'KEY' &&
+      filtered.length === 0 &&
+      serviceFilter === 'ALL' &&
+      !q &&
+      !activeBucket
+    ) {
+      return timeline.events;
+    }
+
+    return filtered;
+  }, [timeline, filterMode, serviceFilter, searchQuery, activeBucket]);
+
+  const rawTimelineEvents = useMemo(() => {
     if (!investigation) return [];
     const q = searchQuery.trim().toLowerCase();
 
     const filtered = investigation.logEntries.filter((entry) => {
-      if (filterMode === 'KEY') {
+      if (filterMode === 'KEY' || filterMode === 'HIGHLIGHTS') {
         if (
           entry.level !== 'FATAL' &&
           entry.level !== 'CRITICAL' &&
@@ -165,10 +289,12 @@ export function TimelineView({
         }
       } else if (filterMode === 'CRITICAL') {
         if (entry.level !== 'CRITICAL' && entry.level !== 'FATAL') return false;
-      } else if (filterMode === 'INFO') {
-        if (entry.level !== 'INFO' && entry.level !== 'DEBUG') return false;
-      } else if (filterMode !== 'ALL' && entry.level !== filterMode) {
-        return false;
+      } else if (filterMode === 'ERROR') {
+        if (entry.level !== 'ERROR') return false;
+      } else if (filterMode === 'WARNING') {
+        if (entry.level !== 'WARNING') return false;
+      } else if (filterMode === 'UNTIMED') {
+        if (entry.timestampMs !== null) return false;
       }
 
       if (serviceFilter !== 'ALL' && entry.service !== serviceFilter) return false;
@@ -195,9 +321,14 @@ export function TimelineView({
     return filtered;
   }, [investigation, filterMode, serviceFilter, searchQuery, activeBucket]);
 
-  const visibleEvents = useMemo(
-    () => timelineEvents.slice(0, visibleLimit),
-    [timelineEvents, visibleLimit]
+  const visibleNodes = useMemo(
+    () => filteredNodes.slice(0, visibleLimit),
+    [filteredNodes, visibleLimit]
+  );
+
+  const visibleRawEvents = useMemo(
+    () => rawTimelineEvents.slice(0, visibleLimit),
+    [rawTimelineEvents, visibleLimit]
   );
 
   const selectedEntry = useMemo(() => {
@@ -209,16 +340,16 @@ export function TimelineView({
     return <DashboardSkeleton />;
   }
 
-  if (!investigation) {
+  if (!investigation || !timeline) {
     return (
       <div className="space-y-5">
         <PageHeader
           title="Incidents"
-          description="Chronological incident timeline with raw log context inspection and correlation chains."
+          description="Chronological incident timeline reconstruction with grouped events, cascading failures, and raw log context."
         />
         <EmptyState
           title="No active incident selected"
-          description="Upload a log file or select a saved investigation to inspect the incident timeline and surrounding raw log lines."
+          description="Upload a log file or select a saved investigation to reconstruct the chronological incident timeline and inspect original log entries."
           actionLabel="Upload logs"
           onAction={() => onNavigate('upload')}
           secondaryActionLabel={history.length > 0 ? `Open history (${history.length})` : undefined}
@@ -265,19 +396,59 @@ export function TimelineView({
   const infoDebugTotal = summary.severityCounts.INFO + summary.severityCounts.DEBUG;
   const spikeCount = anomalies.filter((a) => a.isAnomaly).length;
 
+  const jumpToEvent = (eventId: string, lineNumber: number) => {
+    setViewMode('reconstructed');
+    if (!filteredNodes.some((n) => n.id === eventId)) {
+      setFilterMode('ALL');
+      setServiceFilter('ALL');
+      setSearchQuery('');
+      setActiveBucket(null);
+    }
+    const targetIdx = timeline.events.findIndex((n) => n.id === eventId);
+    if (targetIdx >= visibleLimit) {
+      setVisibleLimit(targetIdx + 40);
+    }
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      next.add(eventId);
+      return next;
+    });
+    onSelectEventLine(lineNumber);
+    window.requestAnimationFrame(() => {
+      nodeRefs.current.get(eventId)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+  };
+
+  const toggleExpand = (eventId: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(eventId)) next.delete(eventId);
+      else next.add(eventId);
+      return next;
+    });
+  };
+
+  const expandAllVisible = () => {
+    setExpandedIds(new Set(visibleNodes.map((n) => n.id)));
+  };
+
+  const collapseAll = () => {
+    setExpandedIds(new Set());
+  };
+
   const selectedListIdx =
     selectedEventLine !== null
-      ? timelineEvents.findIndex((e) => e.lineNumber === selectedEventLine)
+      ? rawTimelineEvents.findIndex((e) => e.lineNumber === selectedEventLine)
       : -1;
 
   const selectAdjacent = (offset: number) => {
-    if (timelineEvents.length === 0) return;
+    if (rawTimelineEvents.length === 0) return;
     const baseIdx = selectedListIdx >= 0 ? selectedListIdx : 0;
-    const nextIdx = Math.max(0, Math.min(timelineEvents.length - 1, baseIdx + offset));
+    const nextIdx = Math.max(0, Math.min(rawTimelineEvents.length - 1, baseIdx + offset));
     if (nextIdx >= visibleLimit) {
       setVisibleLimit(nextIdx + 40);
     }
-    const targetLine = timelineEvents[nextIdx].lineNumber;
+    const targetLine = rawTimelineEvents[nextIdx].lineNumber;
     onSelectEventLine(targetLine);
     rowRefs.current.get(targetLine)?.focus();
   };
@@ -285,16 +456,16 @@ export function TimelineView({
   const handleRowKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      const nextIdx = Math.min(timelineEvents.length - 1, idx + 1);
+      const nextIdx = Math.min(rawTimelineEvents.length - 1, idx + 1);
       if (nextIdx >= visibleLimit) setVisibleLimit(nextIdx + 40);
-      const next = timelineEvents[nextIdx];
+      const next = rawTimelineEvents[nextIdx];
       if (next) {
         onSelectEventLine(next.lineNumber);
         rowRefs.current.get(next.lineNumber)?.focus();
       }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      const prev = timelineEvents[Math.max(0, idx - 1)];
+      const prev = rawTimelineEvents[Math.max(0, idx - 1)];
       if (prev) {
         onSelectEventLine(prev.lineNumber);
         rowRefs.current.get(prev.lineNumber)?.focus();
@@ -310,14 +481,37 @@ export function TimelineView({
         : { label: 'Healthy', color: 'text-emerald-600 dark:text-emerald-400', Icon: CheckCircle2 };
   const HealthIcon = healthMeta.Icon;
 
+  const eventCountLabel =
+    viewMode === 'reconstructed'
+      ? `${filteredNodes.length.toLocaleString()} group${filteredNodes.length === 1 ? '' : 's'}`
+      : `${rawTimelineEvents.length.toLocaleString()} line${rawTimelineEvents.length === 1 ? '' : 's'}`;
+
+  const filterTabs: Array<{ id: TimelineFilter; label: string }> = [
+    { id: 'KEY', label: 'Key events' },
+    { id: 'HIGHLIGHTS', label: 'Highlights' },
+    { id: 'ALL', label: 'All' },
+    { id: 'CRITICAL', label: 'Critical' },
+    { id: 'ERROR', label: 'Error' },
+    { id: 'WARNING', label: 'Warning' },
+    ...(timeline.timestampStats.missingCount > 0
+      ? [{ id: 'UNTIMED' as TimelineFilter, label: `Untimed (${timeline.timestampStats.missingCount})` }]
+      : []),
+  ];
+
   return (
     <div className="space-y-5">
       <PageHeader
         title="Incidents"
-        description={`Timeline and raw log context for ${investigation.fileName}.`}
+        description={`Reconstructed incident timeline and raw log context for ${investigation.fileName}.`}
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <StatusToggle value={investigation.status} onChange={onUpdateStatus} />
+            <TimelineExportMenu
+              investigationId={investigation.id}
+              fileName={investigation.fileName}
+              timeline={timeline}
+              onNotify={onNotify}
+            />
             <button
               type="button"
               onClick={() => onNavigate('ai-investigation')}
@@ -400,7 +594,30 @@ export function TimelineView({
         </div>
       </section>
 
-      {/* Main Split: Chronological Timeline + Docked Context Panel */}
+      {/* Reconstruction Overview Milestones */}
+      <TimelineInsightsStrip
+        timeline={timeline}
+        onJumpToEvent={jumpToEvent}
+        timestampMode={settings.timestampFormat}
+      />
+
+      {/* Potential Cascading Failures */}
+      <TimelineCascadesCard
+        cascades={timeline.cascades}
+        onJumpToEvent={jumpToEvent}
+      />
+
+      {/* Data Quality & Correlation Gaps */}
+      <TimelineQualityGapsCard
+        gaps={timeline.dataQualityGaps}
+        onSelectLine={(ln) => {
+          const host = timeline.events.find((n) => n.lineNumbers.includes(ln));
+          if (host) jumpToEvent(host.id, ln);
+          else onSelectEventLine(ln);
+        }}
+      />
+
+      {/* Main Split: Interactive Chronological Timeline + Docked Context Panel */}
       <div className="flex flex-col lg:flex-row gap-4 items-start">
         <section
           aria-label="Incident timeline"
@@ -409,25 +626,78 @@ export function TimelineView({
           {/* Header, Time-Bucket Strip & Filters */}
           <div className="border-b border-[#e3e7ed] dark:border-[#1e2430] px-4 py-3.5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Clock className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
                 <h3 className="font-display text-sm font-semibold text-neutral-900 dark:text-white">
-                  Event stream
+                  Chronological timeline
                 </h3>
                 <span className="font-mono text-xs tabular-nums text-neutral-500 dark:text-[#8693ab]">
-                  {timelineEvents.length.toLocaleString()} event{timelineEvents.length === 1 ? '' : 's'}
+                  {eventCountLabel}
                 </span>
               </div>
 
-              {activeBucket && (
-                <button
-                  type="button"
-                  onClick={() => setActiveBucket(null)}
-                  className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+              <div className="flex flex-wrap items-center gap-2">
+                {activeBucket && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveBucket(null)}
+                    className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                  >
+                    Clear window ({activeBucket.bucketLabel})
+                  </button>
+                )}
+
+                {viewMode === 'reconstructed' && visibleNodes.length > 0 && (
+                  <div className="flex items-center gap-1.5 text-[11px] text-neutral-500 dark:text-[#8693ab]">
+                    <button
+                      type="button"
+                      onClick={expandAllVisible}
+                      className="hover:text-neutral-900 dark:hover:text-white hover:underline"
+                    >
+                      Expand all
+                    </button>
+                    <span aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      onClick={collapseAll}
+                      className="hover:text-neutral-900 dark:hover:text-white hover:underline"
+                    >
+                      Collapse
+                    </button>
+                  </div>
+                )}
+
+                <div
+                  role="group"
+                  aria-label="Timeline view mode"
+                  className="flex items-center gap-0.5 rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f1f3f6] dark:bg-[#0a0c10] p-0.5"
                 >
-                  Clear window ({activeBucket.bucketLabel})
-                </button>
-              )}
+                  <button
+                    type="button"
+                    aria-pressed={viewMode === 'reconstructed'}
+                    onClick={() => setViewMode('reconstructed')}
+                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      viewMode === 'reconstructed'
+                        ? 'bg-white dark:bg-[#1c212c] text-neutral-900 dark:text-white shadow-xs'
+                        : 'text-neutral-600 dark:text-[#8693ab] hover:text-neutral-900 dark:hover:text-white'
+                    }`}
+                  >
+                    Reconstructed
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={viewMode === 'raw'}
+                    onClick={() => setViewMode('raw')}
+                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      viewMode === 'raw'
+                        ? 'bg-white dark:bg-[#1c212c] text-neutral-900 dark:text-white shadow-xs'
+                        : 'text-neutral-600 dark:text-[#8693ab] hover:text-neutral-900 dark:hover:text-white'
+                    }`}
+                  >
+                    Raw lines
+                  </button>
+                </div>
+              </div>
             </div>
 
             {timeSeries.length > 0 && (
@@ -444,16 +714,7 @@ export function TimelineView({
 
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex flex-wrap items-center gap-0.5 rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-[#f1f3f6] dark:bg-[#0a0c10] p-0.5">
-                {(
-                  [
-                    { id: 'KEY', label: 'Key events' },
-                    { id: 'ALL', label: 'All' },
-                    { id: 'CRITICAL', label: 'Critical' },
-                    { id: 'ERROR', label: 'Error' },
-                    { id: 'WARNING', label: 'Warning' },
-                    { id: 'INFO', label: 'Info' },
-                  ] as Array<{ id: TimelineFilter; label: string }>
-                ).map((tab) => (
+                {filterTabs.map((tab) => (
                   <button
                     key={tab.id}
                     type="button"
@@ -511,145 +772,458 @@ export function TimelineView({
             </div>
           </div>
 
-          {/* Event Stream */}
-          <div className="max-h-[600px] overflow-y-auto divide-y divide-[#e3e7ed] dark:divide-[#1e2430]">
-            {visibleEvents.length === 0 ? (
-              <div className="px-6 py-12 text-center space-y-2">
-                <p className="text-sm font-medium text-neutral-900 dark:text-white">
-                  No events match these filters
-                </p>
-                <p className="text-xs text-neutral-500 dark:text-[#8693ab]">
-                  Adjust severity, service, time window, or search query to view events.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFilterMode('KEY');
-                    setServiceFilter('ALL');
-                    setSearchQuery('');
-                    setActiveBucket(null);
-                  }}
-                  className="mt-2 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] px-3 py-1.5 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-blue-500"
-                >
-                  Reset filters
-                </button>
-              </div>
-            ) : (
-              <>
-                {visibleEvents.map((ev, idx) => {
-                  const isSelected = selectedEventLine === ev.lineNumber;
-                  const isFirstFailure = summary.firstFailure?.lineNumber === ev.lineNumber;
-                  const sev = SEVERITY_META[ev.level];
-                  const prev = idx > 0 ? visibleEvents[idx - 1] : null;
-                  let gapLabel: string | null = null;
-                  if (
-                    prev &&
-                    ev.timestampMs !== null &&
-                    prev.timestampMs !== null &&
-                    ev.timestampMs - prev.timestampMs >= 5000
-                  ) {
-                    const sec = Math.round((ev.timestampMs - prev.timestampMs) / 1000);
-                    gapLabel = sec >= 60 ? `+${Math.round(sec / 60)}m` : `+${sec}s`;
-                  }
+          {/* Reconstructed Grouped Timeline */}
+          {viewMode === 'reconstructed' ? (
+            <div className="max-h-[680px] overflow-y-auto divide-y divide-[#e3e7ed] dark:divide-[#1e2430]">
+              {visibleNodes.length === 0 ? (
+                <div className="px-6 py-12 text-center space-y-2">
+                  <p className="text-sm font-medium text-neutral-900 dark:text-white">
+                    No reconstructed events match these filters
+                  </p>
+                  <p className="text-xs text-neutral-500 dark:text-[#8693ab]">
+                    Adjust severity, service, time window, or search query to inspect events.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFilterMode('KEY');
+                      setServiceFilter('ALL');
+                      setSearchQuery('');
+                      setActiveBucket(null);
+                    }}
+                    className="mt-2 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] px-3 py-1.5 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-blue-500"
+                  >
+                    Reset filters
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {visibleNodes.map((node, idx) => {
+                    const sev = SEVERITY_META[node.level];
+                    const isExpanded = expandedIds.has(node.id);
+                    const isSelected =
+                      selectedEventLine !== null && node.lineNumbers.includes(selectedEventLine);
+                    const incomingRels = relationsByEvent.incoming.get(node.id) ?? [];
+                    const outgoingRels = relationsByEvent.outgoing.get(node.id) ?? [];
+                    const isImportant =
+                      node.highlights.includes('critical-onset') ||
+                      node.highlights.includes('earliest-failure') ||
+                      node.highlights.includes('earliest-warning');
+                    const showUntimedDivider =
+                      node.hasMissingTimestamp &&
+                      (idx === 0 || !visibleNodes[idx - 1].hasMissingTimestamp);
 
-                  return (
-                    <button
-                      key={ev.lineNumber}
-                      ref={(el) => {
-                        if (el) rowRefs.current.set(ev.lineNumber, el);
-                        else rowRefs.current.delete(ev.lineNumber);
-                      }}
-                      type="button"
-                      onClick={() => onSelectEventLine(ev.lineNumber)}
-                      onKeyDown={(e) => handleRowKeyDown(e, idx)}
-                      aria-current={isSelected ? 'true' : undefined}
-                      className={`flex w-full items-start gap-3 px-4 py-3 text-left transition-colors duration-100 focus-visible:outline-offset-[-2px] ${
-                        isSelected
-                          ? 'bg-blue-500/12 dark:bg-blue-500/14'
-                          : 'hover:bg-[#f9fafb] dark:hover:bg-[#141821]'
-                      }`}
-                    >
-                      <div className="w-16 shrink-0 pt-0.5 font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#8693ab]">
-                        <div>{formatTime(ev.timestamp, settings.timestampFormat)}</div>
-                        {gapLabel && (
-                          <div className="text-[10px] text-neutral-400 dark:text-[#5d687d]">
-                            {gapLabel}
+                    const gapLabel =
+                      !node.hasMissingTimestamp &&
+                      node.deltaFromPrevMs !== null &&
+                      node.deltaFromPrevMs >= 1000
+                        ? `+${formatDurationMs(node.deltaFromPrevMs)}`
+                        : null;
+
+                    return (
+                      <div
+                        key={node.id}
+                        ref={(el) => {
+                          if (el) nodeRefs.current.set(node.id, el);
+                          else nodeRefs.current.delete(node.id);
+                        }}
+                        className={isSelected ? 'bg-blue-500/5' : ''}
+                      >
+                        {showUntimedDivider && (
+                          <div className="border-y border-amber-500/30 bg-amber-500/10 px-4 py-2 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+                            Events without timestamps (kept in original file line order — times are not fabricated)
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          aria-expanded={isExpanded}
+                          onClick={() => {
+                            toggleExpand(node.id);
+                            onSelectEventLine(node.firstLineNumber);
+                          }}
+                          className={`flex w-full items-start gap-3 px-4 py-3 text-left transition-colors focus-visible:outline-offset-[-2px] ${
+                            isImportant
+                              ? 'hover:bg-[#f6f8fc] dark:hover:bg-[#141925]'
+                              : 'hover:bg-[#f9fafb] dark:hover:bg-[#141821]'
+                          }`}
+                        >
+                          {/* Timestamp column */}
+                          <div className="w-[78px] shrink-0 pt-0.5 font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#8693ab]">
+                            {node.hasMissingTimestamp ? (
+                              <span className="text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                                NO TIME
+                              </span>
+                            ) : (
+                              <div>{formatTime(node.timestampUtc, settings.timestampFormat)}</div>
+                            )}
+                            {gapLabel && (
+                              <div className="text-[10px] text-neutral-400 dark:text-[#5d687d]">
+                                {gapLabel}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Rail node */}
+                          <div className="flex flex-col items-center pt-1.5 shrink-0 self-stretch" aria-hidden="true">
+                            <span
+                              className={`h-2.5 w-2.5 rounded-full ${sev.barClass} ${
+                                isImportant || isSelected
+                                  ? 'ring-2 ring-blue-500/70 ring-offset-2 ring-offset-white dark:ring-offset-[#10131a]'
+                                  : ''
+                              }`}
+                            />
+                            {idx < visibleNodes.length - 1 && (
+                              <span className="mt-1.5 w-px flex-1 min-h-[16px] bg-[#dfe4ec] dark:bg-[#232936]" />
+                            )}
+                          </div>
+
+                          {/* Event content */}
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                              <span className={`font-semibold ${sev.textClass}`}>{node.level}</span>
+                              <span className="text-neutral-400 dark:text-neutral-600">·</span>
+                              <span className="font-medium text-neutral-800 dark:text-[#d5dce8]">
+                                {node.service}
+                              </span>
+                              {node.entryCount > 1 && (
+                                <span className="rounded border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f1f3f6] dark:bg-[#191f2a] px-1.5 py-0 text-[10px] font-medium tabular-nums text-neutral-700 dark:text-[#c7d0e0]">
+                                  ×{node.entryCount}
+                                </span>
+                              )}
+                              {node.traceIds.slice(0, 1).map((tid) => (
+                                <span
+                                  key={tid}
+                                  className="truncate max-w-[140px] rounded border border-[#e3e7ed] dark:border-[#262e3d] px-1.5 text-[10px] text-neutral-500 dark:text-[#8693ab]"
+                                >
+                                  trace:{tid}
+                                </span>
+                              ))}
+                              {node.errorCodes.slice(0, 1).map((code) => (
+                                <span
+                                  key={code}
+                                  className="rounded border border-blue-500/30 bg-blue-500/8 px-1.5 text-[10px] text-blue-700 dark:text-blue-300"
+                                >
+                                  {code}
+                                </span>
+                              ))}
+                            </div>
+
+                            <p className="font-mono text-xs leading-relaxed text-neutral-900 dark:text-[#e6eaf2] break-words">
+                              {node.title}
+                            </p>
+
+                            {(node.highlights.length > 0 || incomingRels.length > 0 || outgoingRels.length > 0) && (
+                              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                {node.highlights.slice(0, 4).map((h) => {
+                                  const meta = HIGHLIGHT_LABELS[h];
+                                  return (
+                                    <span
+                                      key={h}
+                                      className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${meta.className}`}
+                                    >
+                                      {meta.label}
+                                    </span>
+                                  );
+                                })}
+                                {incomingRels.slice(0, 1).map((rel) => {
+                                  const tier = EVIDENCE_TIER_META[rel.evidenceTier];
+                                  return (
+                                    <span
+                                      key={rel.id}
+                                      title={rel.rationale}
+                                      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-mono ${tier.className}`}
+                                    >
+                                      <Link2 className="h-2.5 w-2.5" />
+                                      from L{rel.sourceLineNumber} · {tier.label}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-2 pt-0.5 shrink-0">
+                            <span className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#7a869e] whitespace-nowrap">
+                              {node.entryCount > 1
+                                ? `L${node.firstLineNumber}–${node.lastLineNumber}`
+                                : `L${node.firstLineNumber}`}
+                            </span>
+                            {isExpanded ? (
+                              <ChevronDown className="h-3.5 w-3.5 text-neutral-400" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5 text-neutral-400" />
+                            )}
+                          </div>
+                        </button>
+
+                        {/* Expanded inline original log lines & evidence relationships */}
+                        {isExpanded && (
+                          <div className="border-t border-[#e3e7ed] dark:border-[#1e2430] bg-[#f7f8fa] dark:bg-[#0b0e14] px-4 py-3 space-y-3 sm:pl-[96px]">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-600 dark:text-[#94a0b8]">
+                              <span className="leading-relaxed">
+                                {node.importanceReason ? `${node.importanceReason} ` : ''}
+                                {node.summary}
+                              </span>
+                              <span className="font-mono text-[10px] tabular-nums text-neutral-500 dark:text-[#7a869e]">
+                                Importance {node.importanceScore}/100
+                              </span>
+                            </div>
+
+                            {/* Evidence-backed relationships */}
+                            {(incomingRels.length > 0 || outgoingRels.length > 0) && (
+                              <div className="rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-white dark:bg-[#10131a] p-2.5 space-y-1.5">
+                                <div className="flex items-center gap-1.5 text-[11px] font-medium text-neutral-700 dark:text-[#c7d0e0]">
+                                  <GitBranch className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                                  Relationships
+                                </div>
+                                {[...incomingRels, ...outgoingRels].slice(0, 4).map((rel) => {
+                                  const isIncoming = rel.targetEventId === node.id;
+                                  const targetId = isIncoming ? rel.sourceEventId : rel.targetEventId;
+                                  const targetLine = isIncoming
+                                    ? rel.sourceLineNumber
+                                    : rel.targetLineNumber;
+                                  const tier = EVIDENCE_TIER_META[rel.evidenceTier];
+                                  return (
+                                    <div
+                                      key={rel.id}
+                                      className="flex flex-wrap items-start justify-between gap-2 text-[11px]"
+                                    >
+                                      <div className="min-w-0 flex-1 space-y-0.5">
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <span className="text-neutral-500 dark:text-[#8693ab]">
+                                            {isIncoming ? 'Follows' : 'Precedes'}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() => jumpToEvent(targetId, targetLine)}
+                                            className="font-mono text-blue-600 dark:text-blue-400 hover:underline"
+                                          >
+                                            L{targetLine}
+                                          </button>
+                                          <span
+                                            className={`rounded border px-1.5 py-0 text-[10px] font-mono ${tier.className}`}
+                                          >
+                                            {tier.label}
+                                          </span>
+                                        </div>
+                                        <p className="text-neutral-500 dark:text-[#7a869e]">
+                                          {rel.rationale}
+                                        </p>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {/* Original log entries verbatim */}
+                            <div className="space-y-1.5">
+                              <p className="text-[11px] font-medium text-neutral-700 dark:text-[#c7d0e0]">
+                                Original log entr{node.originalEntries.length === 1 ? 'y' : 'ies'} ({node.originalEntries.length})
+                              </p>
+                              <div className="max-h-72 overflow-y-auto rounded-md border border-[#e3e7ed] dark:border-[#232936] bg-white dark:bg-[#080a0f] divide-y divide-[#e3e7ed] dark:divide-[#1a1f2a]">
+                                {node.originalEntries.map((orig) => (
+                                  <div key={orig.lineNumber} className="p-2.5 space-y-1.5">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-neutral-500 dark:text-[#7a869e]">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="font-semibold text-neutral-700 dark:text-[#c7d0e0]">
+                                          L{orig.lineNumber}
+                                        </span>
+                                        <span>{orig.timestamp ?? 'no timestamp'}</span>
+                                        {orig.sourceFormat && <span>{orig.sourceFormat}</span>}
+                                      </div>
+                                      <div className="flex items-center gap-2">
+                                        <button
+                                          type="button"
+                                          onClick={() => onSelectEventLine(orig.lineNumber)}
+                                          className="text-blue-600 dark:text-blue-400 hover:underline"
+                                        >
+                                          Inspect context
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => onAskAiAboutEvent(orig)}
+                                          className="inline-flex items-center gap-1 text-neutral-600 dark:text-[#94a0b8] hover:text-blue-600 dark:hover:text-blue-400"
+                                        >
+                                          <Bot className="h-3 w-3" />
+                                          Ask AI
+                                        </button>
+                                      </div>
+                                    </div>
+                                    <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-neutral-900 dark:text-[#e6eaf2]">
+                                      {orig.raw}
+                                    </pre>
+                                    {orig.stackTrace && (
+                                      <pre className="whitespace-pre-wrap break-all rounded border border-red-500/20 bg-red-500/5 p-2 font-mono text-[10px] leading-relaxed text-red-700 dark:text-red-300">
+                                        {orig.stackTrace}
+                                      </pre>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
                           </div>
                         )}
                       </div>
+                    );
+                  })}
 
-                      <div className="flex flex-col items-center pt-1.5 shrink-0" aria-hidden="true">
-                        <span
-                          className={`h-2.5 w-2.5 rounded-full ${sev.barClass} ${
-                            isSelected
-                              ? 'ring-2 ring-blue-500 ring-offset-2 ring-offset-white dark:ring-offset-[#10131a]'
-                              : ''
-                          }`}
-                        />
-                      </div>
+                  {filteredNodes.length > visibleLimit && (
+                    <div className="flex items-center justify-between gap-3 bg-[#f9fafb] dark:bg-[#0d1016] px-4 py-3 text-xs text-neutral-500 dark:text-[#8693ab]">
+                      <span className="font-mono tabular-nums">
+                        Showing {visibleNodes.length} of {filteredNodes.length.toLocaleString()} event groups
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setVisibleLimit((l) => l + 100)}
+                        className="rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#161a23] px-3 py-1 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-blue-500"
+                      >
+                        Load 100 more
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          ) : (
+            /* Flat Raw Lines Stream */
+            <div className="max-h-[600px] overflow-y-auto divide-y divide-[#e3e7ed] dark:divide-[#1e2430]">
+              {visibleRawEvents.length === 0 ? (
+                <div className="px-6 py-12 text-center space-y-2">
+                  <p className="text-sm font-medium text-neutral-900 dark:text-white">
+                    No events match these filters
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFilterMode('KEY');
+                      setServiceFilter('ALL');
+                      setSearchQuery('');
+                      setActiveBucket(null);
+                    }}
+                    className="mt-2 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] px-3 py-1.5 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-blue-500"
+                  >
+                    Reset filters
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {visibleRawEvents.map((ev, idx) => {
+                    const isSelected = selectedEventLine === ev.lineNumber;
+                    const isFirstFailure = summary.firstFailure?.lineNumber === ev.lineNumber;
+                    const sev = SEVERITY_META[ev.level];
+                    const prev = idx > 0 ? visibleRawEvents[idx - 1] : null;
+                    let gapLabel: string | null = null;
+                    if (
+                      prev &&
+                      ev.timestampMs !== null &&
+                      prev.timestampMs !== null &&
+                      ev.timestampMs - prev.timestampMs >= 5000
+                    ) {
+                      const sec = Math.round((ev.timestampMs - prev.timestampMs) / 1000);
+                      gapLabel = sec >= 60 ? `+${Math.round(sec / 60)}m` : `+${sec}s`;
+                    }
 
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                          <span className={`font-semibold ${sev.textClass}`}>{ev.level}</span>
-                          <span className="text-neutral-400 dark:text-neutral-600" aria-hidden="true">
-                            ·
-                          </span>
-                          <span className="text-neutral-700 dark:text-[#c7d0e0]">{ev.service}</span>
-                          {isFirstFailure && (
-                            <>
-                              <span className="text-neutral-400 dark:text-neutral-600" aria-hidden="true">
-                                ·
-                              </span>
-                              <span className="font-medium text-red-600 dark:text-red-400">
-                                First failure
-                              </span>
-                            </>
-                          )}
-                          {ev.traceId && (
-                            <>
-                              <span className="text-neutral-400 dark:text-neutral-600" aria-hidden="true">
-                                ·
-                              </span>
-                              <span className="truncate max-w-[140px] text-neutral-500 dark:text-[#7a869e]">
-                                {ev.traceId}
-                              </span>
-                            </>
+                    return (
+                      <button
+                        key={ev.lineNumber}
+                        ref={(el) => {
+                          if (el) rowRefs.current.set(ev.lineNumber, el);
+                          else rowRefs.current.delete(ev.lineNumber);
+                        }}
+                        type="button"
+                        onClick={() => onSelectEventLine(ev.lineNumber)}
+                        onKeyDown={(e) => handleRowKeyDown(e, idx)}
+                        aria-current={isSelected ? 'true' : undefined}
+                        className={`flex w-full items-start gap-3 px-4 py-3 text-left transition-colors duration-100 focus-visible:outline-offset-[-2px] ${
+                          isSelected
+                            ? 'bg-blue-500/12 dark:bg-blue-500/14'
+                            : 'hover:bg-[#f9fafb] dark:hover:bg-[#141821]'
+                        }`}
+                      >
+                        <div className="w-16 shrink-0 pt-0.5 font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#8693ab]">
+                          <div>{formatTime(ev.timestamp, settings.timestampFormat)}</div>
+                          {gapLabel && (
+                            <div className="text-[10px] text-neutral-400 dark:text-[#5d687d]">
+                              {gapLabel}
+                            </div>
                           )}
                         </div>
-                        <p className="font-mono text-xs leading-relaxed text-neutral-900 dark:text-[#e6eaf2] break-words">
-                          {ev.message}
-                        </p>
-                        {ev.stackTrace && (
-                          <p className="font-mono text-[11px] text-neutral-500 dark:text-[#7a869e]">
-                            Includes stack trace — click to inspect
+
+                        <div className="flex flex-col items-center pt-1.5 shrink-0" aria-hidden="true">
+                          <span
+                            className={`h-2.5 w-2.5 rounded-full ${sev.barClass} ${
+                              isSelected
+                                ? 'ring-2 ring-blue-500 ring-offset-2 ring-offset-white dark:ring-offset-[#10131a]'
+                                : ''
+                            }`}
+                          />
+                        </div>
+
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                            <span className={`font-semibold ${sev.textClass}`}>{ev.level}</span>
+                            <span className="text-neutral-400 dark:text-neutral-600" aria-hidden="true">
+                              ·
+                            </span>
+                            <span className="text-neutral-700 dark:text-[#c7d0e0]">{ev.service}</span>
+                            {isFirstFailure && (
+                              <>
+                                <span className="text-neutral-400 dark:text-neutral-600" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span className="font-medium text-red-600 dark:text-red-400">
+                                  First failure
+                                </span>
+                              </>
+                            )}
+                            {ev.traceId && (
+                              <>
+                                <span className="text-neutral-400 dark:text-neutral-600" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span className="truncate max-w-[140px] text-neutral-500 dark:text-[#7a869e]">
+                                  {ev.traceId}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                          <p className="font-mono text-xs leading-relaxed text-neutral-900 dark:text-[#e6eaf2] break-words">
+                            {ev.message}
                           </p>
-                        )}
-                      </div>
+                          {ev.stackTrace && (
+                            <p className="font-mono text-[11px] text-neutral-500 dark:text-[#7a869e]">
+                              Includes stack trace — click to inspect
+                            </p>
+                          )}
+                        </div>
 
-                      <span className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#7a869e] whitespace-nowrap shrink-0 pt-0.5">
-                        L{ev.lineNumber}
+                        <span className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-[#7a869e] whitespace-nowrap shrink-0 pt-0.5">
+                          L{ev.lineNumber}
+                        </span>
+                      </button>
+                    );
+                  })}
+
+                  {rawTimelineEvents.length > visibleLimit && (
+                    <div className="flex items-center justify-between gap-3 bg-[#f9fafb] dark:bg-[#0d1016] px-4 py-3 text-xs text-neutral-500 dark:text-[#8693ab]">
+                      <span className="font-mono tabular-nums">
+                        Showing {visibleRawEvents.length} of {rawTimelineEvents.length.toLocaleString()} events
                       </span>
-                    </button>
-                  );
-                })}
-
-                {timelineEvents.length > visibleLimit && (
-                  <div className="flex items-center justify-between gap-3 bg-[#f9fafb] dark:bg-[#0d1016] px-4 py-3 text-xs text-neutral-500 dark:text-[#8693ab]">
-                    <span className="font-mono tabular-nums">
-                      Showing {visibleEvents.length} of {timelineEvents.length.toLocaleString()} events
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setVisibleLimit((l) => l + 150)}
-                      className="rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#161a23] px-3 py-1 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-blue-500"
-                    >
-                      Load 150 more
-                    </button>
-                  </div>
-                )}
-              </>
-            )}
-          </div>
+                      <button
+                        type="button"
+                        onClick={() => setVisibleLimit((l) => l + 150)}
+                        className="rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-white dark:bg-[#161a23] px-3 py-1 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-blue-500"
+                      >
+                        Load 150 more
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
         </section>
 
         {/* Docked Side Context Panel (lg+) */}
@@ -668,7 +1242,7 @@ export function TimelineView({
               onOpenInExplorer={onOpenExplorerAtLine}
               onAskAiAboutEvent={onAskAiAboutEvent}
               hasPrev={selectedListIdx > 0}
-              hasNext={selectedListIdx >= 0 && selectedListIdx < timelineEvents.length - 1}
+              hasNext={selectedListIdx >= 0 && selectedListIdx < rawTimelineEvents.length - 1}
               onPrev={() => selectAdjacent(-1)}
               onNext={() => selectAdjacent(1)}
               onNotify={onNotify}
@@ -701,7 +1275,7 @@ export function TimelineView({
                 onOpenInExplorer={onOpenExplorerAtLine}
                 onAskAiAboutEvent={onAskAiAboutEvent}
                 hasPrev={selectedListIdx > 0}
-                hasNext={selectedListIdx >= 0 && selectedListIdx < timelineEvents.length - 1}
+                hasNext={selectedListIdx >= 0 && selectedListIdx < rawTimelineEvents.length - 1}
                 onPrev={() => selectAdjacent(-1)}
                 onNext={() => selectAdjacent(1)}
                 onNotify={onNotify}
