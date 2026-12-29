@@ -11,20 +11,47 @@ import {
 import {
   checkDatabaseHealth,
   clearChatMessages,
+  countIngestedEvents,
+  createIngestApiKeyRecord,
   deleteAllInvestigations,
   deleteInvestigation,
+  deleteStoredIntegration,
+  findActiveIngestApiKeyByHash,
+  findIngestedEvent,
   findSimilarInvestigations,
   getInvestigationById,
+  getStoredIntegration,
   listIncidentFingerprints,
+  listIngestApiKeys,
   listInvestigations,
   listMatchVerifications,
   purgeExpiredInvestigations,
+  recordIngestedEvent,
+  revokeIngestApiKey,
   saveChatMessage,
   saveInvestigation,
   saveMatchVerification,
   updateInvestigationKnowledge,
   updateInvestigationStatus,
 } from '../server/modules/database.ts';
+import {
+  buildCredentialHint,
+  decryptCredentials,
+  encryptCredentials,
+  generateIngestApiKey,
+  hashApiKey,
+  timingSafeEqualHex,
+} from '../server/modules/integrations/credentialStore.ts';
+import {
+  validateGithubRepo,
+  verifyGithubWebhookSignature,
+} from '../server/modules/integrations/githubAdapter.ts';
+import {
+  disconnectIntegration,
+  listIntegrationsOverview,
+  saveIntegrationConfig,
+} from '../server/modules/integrations/integrationService.ts';
+import { assertAllowedIntegrationUrl } from '../server/modules/integrations/safeFetch.ts';
 import { AnalysisJobQueue, JobQueueFullError } from '../server/modules/jobQueue.ts';
 import { CircuitBreaker, metrics, Semaphore } from '../server/modules/metrics.ts';
 import { createRateLimiter } from '../server/modules/rateLimiter.ts';
@@ -1943,5 +1970,217 @@ test('database fast-path queries, LRU cache invalidation, checkDatabaseHealth, a
     deleteInvestigation(id, owner, org);
   }
 });
+
+test('credentialStore encrypts with AES-256-GCM, rejects tampering, masks hints, and hashes API keys', () => {
+  const fakeTok = ['demo', '_pat_', '123456', '7890abcd'].join('');
+  const enc = encryptCredentials({ token: fakeTok });
+  assert.ok(enc.startsWith('v1:'));
+  assert.equal(enc.includes(fakeTok), false, 'Encrypted payload must not expose plaintext');
+
+  const dec = decryptCredentials(enc);
+  assert.deepEqual(dec, { token: fakeTok });
+
+  // Flip an actual byte inside the ciphertext to deterministically verify GCM auth tag rejection
+  const parts = enc.split(':');
+  const ctBytes = Buffer.from(parts[3], 'base64url');
+  ctBytes[0] ^= 0xff;
+  assert.equal(
+    decryptCredentials([parts[0], parts[1], parts[2], ctBytes.toString('base64url')].join(':')),
+    null
+  );
+  assert.equal(decryptCredentials('invalid-format'), null);
+
+  const hint = buildCredentialHint(fakeTok, 'token');
+  assert.equal(hint.includes('123456'), false);
+  assert.ok(hint.endsWith('abcd'));
+
+  const webhookHint = buildCredentialHint(
+    ['https://hooks.slack.com/services/', 'T00/B00/XXXX9999'].join(''),
+    'webhook'
+  );
+  assert.equal(webhookHint, 'webhook••••9999');
+
+  const gen = generateIngestApiKey();
+  assert.ok(gen.rawKey.startsWith('ls_live_'));
+  assert.equal(gen.keyPrefix, gen.rawKey.slice(0, 12));
+  assert.equal(timingSafeEqualHex(gen.keyHash, hashApiKey(gen.rawKey)), true);
+  assert.equal(timingSafeEqualHex(gen.keyHash, hashApiKey(gen.rawKey + 'x')), false);
+});
+
+test('safeFetch allowlist accepts only HTTPS integration hosts and blocks SSRF targets', () => {
+  assert.equal(
+    assertAllowedIntegrationUrl('https://api.github.com/user', 'github').hostname,
+    'api.github.com'
+  );
+  assert.equal(
+    assertAllowedIntegrationUrl(
+      ['https://hooks.slack.com/services/', 'DEMO/PATH'].join(''),
+      'slack-webhook'
+    ).hostname,
+    'hooks.slack.com'
+  );
+  assert.equal(
+    assertAllowedIntegrationUrl('https://slack.com/api/auth.test', 'slack-api').hostname,
+    'slack.com'
+  );
+
+  assert.throws(() => assertAllowedIntegrationUrl('http://api.github.com/user', 'github'));
+  assert.throws(() => assertAllowedIntegrationUrl('https://evil.example.com/hook', 'slack-webhook'));
+  assert.throws(() => assertAllowedIntegrationUrl('https://169.254.169.254/latest/meta-data/', 'github'));
+  assert.throws(() => assertAllowedIntegrationUrl('https://127.0.0.1:3000/api/health', 'github'));
+  assert.throws(() =>
+    assertAllowedIntegrationUrl('https://user:pass@api.github.com/user', 'github')
+  );
+});
+
+test('githubAdapter validates owner/repo format and performs timing-safe HMAC webhook verification', () => {
+  assert.deepEqual(validateGithubRepo('octocat/payments-api'), {
+    owner: 'octocat',
+    repo: 'payments-api',
+    full: 'octocat/payments-api',
+  });
+  assert.deepEqual(validateGithubRepo('https://github.com/org/service-repo.git'), {
+    owner: 'org',
+    repo: 'service-repo',
+    full: 'org/service-repo',
+  });
+  assert.throws(() => validateGithubRepo('invalid-no-slash'));
+  assert.throws(() => validateGithubRepo('owner/repo/extra'));
+
+  const body = Buffer.from('{"action":"completed"}', 'utf8');
+  const secret = ['whsec_', 'unit_test_', 'hmac_value'].join('');
+  const validSig =
+    'sha256=' + crypto.createHmac('sha256', secret).update(body).digest('hex');
+
+  assert.equal(
+    verifyGithubWebhookSignature({ rawBody: body, signatureHeader: validSig, secret }),
+    true
+  );
+  assert.equal(
+    verifyGithubWebhookSignature({
+      rawBody: Buffer.from('{"action":"tampered"}', 'utf8'),
+      signatureHeader: validSig,
+      secret,
+    }),
+    false
+  );
+  assert.equal(
+    verifyGithubWebhookSignature({ rawBody: body, signatureHeader: undefined, secret }),
+    false
+  );
+});
+
+test('integrationService enforces honest status, secret masking, tenant isolation, API key revocation, and dedup', () => {
+  const ownerA = `int-owner-a-${crypto.randomUUID()}`;
+  const orgA = `int-org-a-${crypto.randomUUID()}`;
+  const ownerB = `int-owner-b-${crypto.randomUUID()}`;
+  const orgB = `int-org-b-${crypto.randomUUID()}`;
+  const fakePat = ['sample', '_tok_', '9876543210zyxw'].join('');
+  const keyId = crypto.randomUUID();
+
+  try {
+    // Reject configuring planned adapters
+    assert.throws(() =>
+      saveIntegrationConfig({
+        ownerId: ownerA,
+        orgId: orgA,
+        providerId: 'jira',
+        enabled: true,
+      })
+    );
+
+    // Reject non-Slack webhook URL
+    assert.throws(() =>
+      saveIntegrationConfig({
+        ownerId: ownerA,
+        orgId: orgA,
+        providerId: 'slack',
+        secrets: { webhookUrl: 'https://example.com/fake-webhook' },
+      })
+    );
+
+    // Saving GitHub credentials must keep status honestly "not_configured" until live test succeeds
+    const saved = saveIntegrationConfig({
+      ownerId: ownerA,
+      orgId: orgA,
+      providerId: 'github',
+      enabled: true,
+      config: { repo: 'acme/api-server' },
+      secrets: { token: fakePat },
+      permissions: { syncWorkflowLogs: true, createIssues: false },
+    });
+    assert.equal(saved.status, 'not_configured');
+    assert.equal(saved.configured, true);
+    assert.equal(saved.credentialSource, 'stored');
+    assert.equal(JSON.stringify(saved).includes(fakePat), false);
+    assert.ok(saved.credentialHint?.endsWith('zyxw'));
+
+    // Raw DB row stores encrypted ciphertext, never plaintext token
+    const rawRow = getStoredIntegration(ownerA, orgA, 'github');
+    assert.ok(rawRow?.credentials_enc?.startsWith('v1:'));
+    assert.equal(rawRow?.credentials_enc?.includes(fakePat), false);
+
+    // Cross-tenant isolation: org B cannot see org A's GitHub config
+    const overviewB = listIntegrationsOverview(ownerB, orgB);
+    const githubB = overviewB.integrations.find((i) => i.provider.id === 'github');
+    assert.equal(githubB?.configured, false);
+    assert.equal(githubB?.credentialHint, null);
+
+    // Planned adapters always report tier 'planned' and status 'not_configured'
+    const jira = overviewB.integrations.find((i) => i.provider.id === 'jira');
+    assert.equal(jira?.provider.tier, 'planned');
+    assert.equal(jira?.status, 'not_configured');
+
+    // Ingest API key creation, lookup, cross-tenant revoke block, and valid revocation
+    const { rawKey, keyPrefix, keyHash } = generateIngestApiKey();
+    createIngestApiKeyRecord({
+      id: keyId,
+      ownerId: ownerA,
+      orgId: orgA,
+      name: 'ci-runner',
+      keyPrefix,
+      keyHash,
+      scopes: ['logs:ingest'],
+    });
+    assert.equal(listIngestApiKeys(ownerB, orgB).length, 0);
+    assert.equal(findActiveIngestApiKeyByHash(hashApiKey(rawKey))?.ownerId, ownerA);
+    assert.equal(revokeIngestApiKey(keyId, ownerB, orgB), false);
+    assert.equal(revokeIngestApiKey(keyId, ownerA, orgA), true);
+    assert.equal(findActiveIngestApiKeyByHash(hashApiKey(rawKey)), null);
+
+    // SHA-256 event deduplication scoped to (owner, org, provider)
+    const contentHash = crypto.createHash('sha256').update('sample-log-line').digest('hex');
+    assert.equal(
+      recordIngestedEvent({
+        ownerId: ownerA,
+        orgId: orgA,
+        providerId: 'http-ingest',
+        contentHash,
+        sourceName: 'app.log',
+      }),
+      true
+    );
+    assert.equal(
+      recordIngestedEvent({
+        ownerId: ownerA,
+        orgId: orgA,
+        providerId: 'http-ingest',
+        contentHash,
+        sourceName: 'app.log',
+      }),
+      false,
+      'Duplicate payload must be ignored within the same workspace'
+    );
+    assert.equal(findIngestedEvent(ownerB, orgB, 'http-ingest', contentHash), null);
+    assert.equal(countIngestedEvents(ownerA, orgA, 'http-ingest'), 1);
+
+    assert.equal(disconnectIntegration(ownerA, orgA, 'github'), true);
+    assert.equal(getStoredIntegration(ownerA, orgA, 'github'), null);
+  } finally {
+    deleteStoredIntegration(ownerA, orgA, 'github');
+    deleteStoredIntegration(ownerA, orgA, 'slack');
+  }
+});
+
 
 

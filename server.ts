@@ -24,21 +24,57 @@ import {
   checkDatabaseHealth,
   clearChatMessages,
   closeDatabase,
+  createIngestApiKeyRecord,
   deleteAllInvestigations,
   deleteInvestigation,
+  findActiveIngestApiKeyByHash,
+  findIngestedEvent,
   findSimilarInvestigations,
   getInvestigationById,
+  getStoredIntegration,
+  listGithubWebhookIntegrations,
   listIncidentFingerprints,
   listInvestigations,
   listMatchVerifications,
   purgeExpiredInvestigations,
+  recordIngestedEvent,
+  revokeIngestApiKey,
   saveChatMessage,
   saveInvestigation,
   saveMatchVerification,
+  updateIngestedEventInvestigation,
   updateInvestigationKnowledge,
   updateInvestigationReport,
   updateInvestigationStatus,
+  upsertStoredIntegration,
 } from './server/modules/database.ts';
+import {
+  generateIngestApiKey,
+  hashApiKey,
+} from './server/modules/integrations/credentialStore.ts';
+import {
+  createGithubIssueFromInvestigation,
+  fetchGithubFailedRuns,
+  testGithubConnection,
+  validateGithubRepo,
+  verifyGithubWebhookSignature,
+} from './server/modules/integrations/githubAdapter.ts';
+import {
+  disconnectIntegration,
+  getEffectiveCredentials,
+  listIntegrationsOverview,
+  saveIntegrationConfig,
+  toPublicIntegrationState,
+} from './server/modules/integrations/integrationService.ts';
+import {
+  getDefaultPermissions,
+  getProviderMeta,
+} from './server/modules/integrations/registry.ts';
+import {
+  sendSlackIncidentAlert,
+  testSlackConnection,
+} from './server/modules/integrations/slackAdapter.ts';
+import type { IntegrationProviderId } from './server/modules/integrations/types.ts';
 import {
   buildHistoricalAnalytics,
   buildIncidentComparison,
@@ -893,6 +929,392 @@ async function startServer() {
     windowMs: 60_000,
     maxRequests: 20,
   });
+
+  // Dedicated rate limiters for external machine-to-machine ingestion & webhooks
+  const ingestLimiter = createRateLimiter({
+    name: 'ingest',
+    windowMs: 60_000,
+    maxRequests: 30,
+  });
+  const webhookLimiter = createRateLimiter({
+    name: 'webhook',
+    windowMs: 60_000,
+    maxRequests: 30,
+  });
+
+  // Machine-to-machine GitHub webhook (HMAC-SHA256 verified on raw body; no browser cookie/CSRF)
+  app.post(
+    '/api/webhooks/github',
+    webhookLimiter,
+    express.raw({ type: 'application/json', limit: '5mb' }),
+    async (req: Request, res: Response) => {
+      try {
+        const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (rawBody.byteLength === 0) {
+          res.status(400).json({ error: 'Empty webhook payload.' });
+          return;
+        }
+        const sigHeader = req.get('x-hub-signature-256');
+        const eventType = req.get('x-github-event') || 'unknown';
+
+        if (!sigHeader) {
+          res.status(401).json({ error: 'Missing X-Hub-Signature-256 header.' });
+          return;
+        }
+
+        let payload: Record<string, unknown>;
+        try {
+          payload = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown>;
+        } catch {
+          res.status(400).json({ error: 'Malformed JSON webhook body.' });
+          return;
+        }
+
+        const repoFullName = String(
+          (payload.repository as { full_name?: string } | undefined)?.full_name ?? ''
+        )
+          .trim()
+          .toLowerCase();
+
+        const candidates = listGithubWebhookIntegrations();
+        let matched: {
+          ownerId: string;
+          orgId: string;
+          repo: string;
+          acceptWebhook: boolean;
+        } | null = null;
+
+        for (const row of candidates) {
+          let perms: Record<string, boolean> = {};
+          let cfg: Record<string, string> = {};
+          try {
+            perms = JSON.parse(row.permissions_json) as Record<string, boolean>;
+            cfg = JSON.parse(row.config_json) as Record<string, string>;
+          } catch {
+            continue;
+          }
+          if (!perms.notifyOnCritical) continue;
+          const { credentials } = getEffectiveCredentials(row, 'github');
+          const secret = credentials.webhookSecret?.trim();
+          if (!secret) continue;
+          const cfgRepo = (cfg.repo ?? '').trim().toLowerCase();
+          if (repoFullName && cfgRepo && cfgRepo !== repoFullName) continue;
+          if (verifyGithubWebhookSignature({ rawBody, signatureHeader: sigHeader, secret })) {
+            matched = {
+              ownerId: row.owner_id,
+              orgId: row.org_id,
+              repo: cfg.repo || repoFullName || 'github-repo',
+              acceptWebhook: true,
+            };
+            break;
+          }
+        }
+
+        if (!matched) {
+          res.status(401).json({ error: 'Invalid webhook signature or no matching workspace.' });
+          return;
+        }
+
+        if (eventType === 'ping') {
+          res.json({ ok: true, event: 'ping', message: 'Webhook signature verified.' });
+          return;
+        }
+
+        if (eventType !== 'workflow_run') {
+          res.json({ ok: true, ignored: true, event: eventType });
+          return;
+        }
+
+        const action = String(payload.action ?? '');
+        const run = (payload.workflow_run ?? {}) as Record<string, unknown>;
+        const conclusion = String(run.conclusion ?? '');
+        if (
+          action !== 'completed' ||
+          (conclusion !== 'failure' && conclusion !== 'timed_out' && conclusion !== 'cancelled')
+        ) {
+          res.json({ ok: true, ignored: true, action, conclusion });
+          return;
+        }
+
+        const runId = String(run.id ?? Date.now());
+        const workflowName = String(run.name ?? 'github-actions');
+        const ts = String(run.updated_at ?? run.created_at ?? new Date().toISOString());
+        const branch = String(run.head_branch ?? 'unknown');
+        const sha = String(run.head_sha ?? '').slice(0, 7) || 'unknown';
+        const title = redactText(String(run.display_title ?? workflowName)).slice(0, 200);
+        const runUrl = String(run.html_url ?? '');
+        const logText = `${ts} ERROR [${workflowName}] Webhook workflow_run #${runId} conclusion=${conclusion} branch=${branch} sha=${sha} title="${title}" url=${runUrl}`;
+        const contentHash = crypto
+          .createHash('sha256')
+          .update(`github-webhook::${matched.repo}::${runId}::${logText}`, 'utf8')
+          .digest('hex');
+
+        const sourceName = sanitizeFileName(
+          `gh_webhook_${matched.repo.replace('/', '_')}_run_${runId}.log`
+        );
+        const existingEvent = findIngestedEvent(
+          matched.ownerId,
+          matched.orgId,
+          'github',
+          contentHash
+        );
+        if (existingEvent) {
+          res.status(200).json({
+            ok: true,
+            deduplicated: true,
+            investigationId: existingEvent.investigationId,
+          });
+          return;
+        }
+
+        recordIngestedEvent({
+          ownerId: matched.ownerId,
+          orgId: matched.orgId,
+          providerId: 'github',
+          externalId: `${matched.repo}#${runId}`,
+          contentHash,
+          sourceName,
+        });
+
+        const buf = Buffer.from(logText, 'utf8');
+        const job = jobQueue.enqueue({
+          ownerId: matched.ownerId,
+          orgId: matched.orgId,
+          kind: 'analyze',
+          sourceName,
+          totalBytes: buf.byteLength,
+          runner: async (reporter) => {
+            const result = await runFullAnalysisPipeline({
+              rawBuffer: buf,
+              fileName: sourceName,
+              fileSizeBytes: buf.byteLength,
+              ownerId: matched.ownerId,
+              orgId: matched.orgId,
+              forceLocalMode: true,
+              reporter,
+            });
+            updateIngestedEventInvestigation({
+              ownerId: matched.ownerId,
+              orgId: matched.orgId,
+              providerId: 'github',
+              contentHash,
+              investigationId: result.investigation.id,
+            });
+            return {
+              investigationId: result.investigation.id,
+              aiFallbackUsed: result.aiFallbackUsed,
+              notice: result.notice,
+            };
+          },
+        });
+
+        res.status(202).json({ ok: true, queued: true, jobId: job.id, deduplicated: false });
+      } catch (err) {
+        if (err instanceof JobQueueFullError) {
+          res.setHeader('Retry-After', '5');
+          res.status(503).json({ error: err.message });
+          return;
+        }
+        const formatted = formatApiError(err);
+        res.status(formatted.status).json({ error: formatted.message });
+      }
+    }
+  );
+
+  // Machine-to-machine HTTP Log Ingestion API (Bearer ls_live_... key auth; no browser cookie/CSRF)
+  app.post(
+    '/api/ingest/logs',
+    ingestLimiter,
+    express.text({ type: ['text/plain', 'application/x-ndjson'], limit: '15mb' }),
+    express.json({ limit: '15mb' }),
+    async (req: Request, res: Response) => {
+      try {
+        const authHeader = req.get('authorization') || '';
+        const match = /^Bearer\s+(ls_live_[A-Za-z0-9_-]{16,128})$/.exec(authHeader.trim());
+        if (!match) {
+          res.status(401).json({
+            error: 'Missing or invalid Bearer API key. Generate a key in Settings > Integrations.',
+          });
+          return;
+        }
+        const keyRecord = findActiveIngestApiKeyByHash(hashApiKey(match[1]));
+        if (!keyRecord || !keyRecord.scopes.includes('logs:ingest')) {
+          res.status(401).json({ error: 'API key is invalid, revoked, or lacks logs:ingest scope.' });
+          return;
+        }
+
+        let logText = '';
+        let rawFileName = 'ingested_logs.log';
+        let forceLocalMode = false;
+
+        if (typeof req.body === 'string') {
+          logText = req.body;
+          const headerName = req.get('x-logsense-source');
+          if (headerName) rawFileName = headerName;
+        } else if (req.body && typeof req.body === 'object') {
+          const bodyObj = req.body as Record<string, unknown>;
+          if (typeof bodyObj.source === 'string' && bodyObj.source.trim()) {
+            rawFileName = bodyObj.source.trim();
+          } else if (typeof bodyObj.fileName === 'string' && bodyObj.fileName.trim()) {
+            rawFileName = bodyObj.fileName.trim();
+          } else if (typeof bodyObj.service === 'string' && bodyObj.service.trim()) {
+            rawFileName = `${bodyObj.service.trim()}.log`;
+          }
+          if (bodyObj.mode === 'local') forceLocalMode = true;
+
+          if (typeof bodyObj.content === 'string') {
+            logText = bodyObj.content;
+          } else if (typeof bodyObj.logs === 'string') {
+            logText = bodyObj.logs;
+          } else if (Array.isArray(bodyObj.logs)) {
+            logText = bodyObj.logs
+              .map((entry) => (typeof entry === 'string' ? entry : JSON.stringify(entry)))
+              .join('\n');
+            if (!path.extname(rawFileName)) rawFileName = `${rawFileName}.jsonl`;
+          } else if (Array.isArray(req.body)) {
+            logText = (req.body as unknown[])
+              .map((entry) => (typeof entry === 'string' ? entry : JSON.stringify(entry)))
+              .join('\n');
+            rawFileName = 'ingested_logs.jsonl';
+          } else {
+            logText = JSON.stringify(bodyObj);
+            if (!path.extname(rawFileName)) rawFileName = `${rawFileName}.json`;
+          }
+        }
+
+        if (!logText.trim()) {
+          res.status(400).json({ error: 'Request body contains no log content to ingest.' });
+          return;
+        }
+
+        let safeName = sanitizeFileName(rawFileName, 'ingested_logs.log');
+        const ext = path.extname(safeName).toLowerCase();
+        if (!ALLOWED_EXTENSIONS.has(ext)) safeName = `${safeName}.log`;
+
+        const buf = Buffer.from(logText, 'utf8');
+        validateLogBuffer(buf, safeName);
+
+        const row = getStoredIntegration(keyRecord.ownerId, keyRecord.orgId, 'http-ingest');
+        const defaultPerms = getDefaultPermissions(getProviderMeta('http-ingest')!);
+        let perms = defaultPerms;
+        if (row?.permissions_json) {
+          try {
+            perms = { ...defaultPerms, ...(JSON.parse(row.permissions_json) as Record<string, boolean>) };
+          } catch {
+            // keep defaults
+          }
+        }
+
+        const contentHash = crypto
+          .createHash('sha256')
+          .update(buf)
+          .digest('hex');
+
+        if (perms.deduplicateByHash !== false) {
+          const existingEvent = findIngestedEvent(
+            keyRecord.ownerId,
+            keyRecord.orgId,
+            'http-ingest',
+            contentHash
+          );
+          if (existingEvent) {
+            res.status(200).json({
+              ok: true,
+              deduplicated: true,
+              investigationId: existingEvent.investigationId,
+              message: 'Identical payload already ingested; skipped duplicate investigation.',
+            });
+            return;
+          }
+        }
+
+        recordIngestedEvent({
+          ownerId: keyRecord.ownerId,
+          orgId: keyRecord.orgId,
+          providerId: 'http-ingest',
+          externalId: req.get('x-logsense-event-id') || null,
+          contentHash,
+          sourceName: safeName,
+        });
+
+        const useAsync =
+          req.query.async === 'true' ||
+          (req.query.async !== 'false' && perms.allowAsyncAnalysis !== false);
+
+        if (useAsync) {
+          const job = jobQueue.enqueue({
+            ownerId: keyRecord.ownerId,
+            orgId: keyRecord.orgId,
+            kind: 'analyze',
+            sourceName: safeName,
+            totalBytes: buf.byteLength,
+            runner: async (reporter) => {
+              const result = await runFullAnalysisPipeline({
+                rawBuffer: buf,
+                fileName: safeName,
+                fileSizeBytes: buf.byteLength,
+                ownerId: keyRecord.ownerId,
+                orgId: keyRecord.orgId,
+                forceLocalMode,
+                reporter,
+              });
+              updateIngestedEventInvestigation({
+                ownerId: keyRecord.ownerId,
+                orgId: keyRecord.orgId,
+                providerId: 'http-ingest',
+                contentHash,
+                investigationId: result.investigation.id,
+              });
+              return {
+                investigationId: result.investigation.id,
+                aiFallbackUsed: result.aiFallbackUsed,
+                notice: result.notice,
+              };
+            },
+          });
+          res.status(202).json({
+            ok: true,
+            queued: true,
+            deduplicated: false,
+            jobId: job.id,
+            contentHash: contentHash.slice(0, 16),
+          });
+          return;
+        }
+
+        const result = await runFullAnalysisPipeline({
+          rawBuffer: buf,
+          fileName: safeName,
+          fileSizeBytes: buf.byteLength,
+          ownerId: keyRecord.ownerId,
+          orgId: keyRecord.orgId,
+          forceLocalMode,
+        });
+        updateIngestedEventInvestigation({
+          ownerId: keyRecord.ownerId,
+          orgId: keyRecord.orgId,
+          providerId: 'http-ingest',
+          contentHash,
+          investigationId: result.investigation.id,
+        });
+        res.status(201).json({
+          ok: true,
+          deduplicated: false,
+          investigationId: result.investigation.id,
+          contentHash: contentHash.slice(0, 16),
+          aiFallbackUsed: result.aiFallbackUsed,
+        });
+      } catch (err) {
+        if (err instanceof JobQueueFullError) {
+          res.setHeader('Retry-After', '5');
+          res.status(503).json({ error: err.message });
+          return;
+        }
+        const formatted = formatApiError(err);
+        res.status(formatted.status).json({ error: formatted.message });
+      }
+    }
+  );
 
   // Higher JSON cap strictly for /api/analyze/paste; compact 1 MB cap for all other routes
   app.use('/api/analyze/paste', express.json({ limit: '15mb' }));
@@ -1881,6 +2303,420 @@ async function startServer() {
       res.status(formatted.status).json({ error: formatted.message });
     }
   });
+
+  // -------------------------------------------------------------------------
+  // Infrastructure Integrations API (session-protected & org-isolated)
+  // -------------------------------------------------------------------------
+
+  app.param('providerId', (_req: Request, res: Response, next: NextFunction, val: string) => {
+    if (!getProviderMeta(val)) {
+      res.status(400).json({ error: 'Unknown integration provider.' });
+      return;
+    }
+    next();
+  });
+
+  app.param('keyId', (_req: Request, res: Response, next: NextFunction, val: string) => {
+    if (!isValidUuid(val)) {
+      res.status(400).json({ error: 'Invalid API key identifier.' });
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/integrations', (req: Request, res: Response) => {
+    try {
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      res.json(listIntegrationsOverview(ownerId, orgId));
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.put('/api/integrations/:providerId', mutationLimiter, (req: Request, res: Response) => {
+    try {
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const providerId = String(req.params.providerId) as IntegrationProviderId;
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const updated = saveIntegrationConfig({
+        ownerId,
+        orgId,
+        providerId,
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+        config:
+          body.config && typeof body.config === 'object' && !Array.isArray(body.config)
+            ? (body.config as Record<string, unknown>)
+            : undefined,
+        secrets:
+          body.secrets && typeof body.secrets === 'object' && !Array.isArray(body.secrets)
+            ? (body.secrets as Record<string, unknown>)
+            : undefined,
+        permissions:
+          body.permissions && typeof body.permissions === 'object' && !Array.isArray(body.permissions)
+            ? (body.permissions as Record<string, unknown>)
+            : undefined,
+      });
+      res.json({ integration: updated });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not save integration configuration.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post(
+    '/api/integrations/:providerId/test',
+    mutationLimiter,
+    async (req: Request, res: Response) => {
+      try {
+        const ownerId = getRequestSessionId(req);
+        const orgId = getRequestOrgId(req);
+        const providerId = String(req.params.providerId) as IntegrationProviderId;
+        const meta = getProviderMeta(providerId);
+        if (!meta || meta.tier === 'planned') {
+          res.status(400).json({ error: 'This integration adapter is not yet available for live testing.' });
+          return;
+        }
+
+        const existing = getStoredIntegration(ownerId, orgId, providerId);
+        const cfg = existing?.config_json
+          ? (JSON.parse(existing.config_json) as Record<string, string>)
+          : {};
+        const perms = existing?.permissions_json
+          ? (JSON.parse(existing.permissions_json) as Record<string, boolean>)
+          : getDefaultPermissions(meta);
+        const { credentials } = getEffectiveCredentials(existing, providerId);
+        const now = new Date().toISOString();
+
+        if (providerId === 'http-ingest') {
+          const state = toPublicIntegrationState(ownerId, orgId, providerId, existing);
+          res.json({
+            ok: state.configured,
+            message: state.configured
+              ? 'HTTP Log Ingestion API is active with scoped Bearer API key(s).'
+              : 'Create at least one API key before sending logs to /api/ingest/logs.',
+            integration: state,
+          });
+          return;
+        }
+
+        let result: { ok: boolean; message: string; details?: Record<string, string | number> };
+        if (providerId === 'github') {
+          const repo = cfg.repo?.trim() || '';
+          const token = credentials.token?.trim() || '';
+          if (!repo) {
+            result = { ok: false, message: 'Save a target repository (owner/repo) before testing.' };
+          } else {
+            validateGithubRepo(repo);
+            result = await testGithubConnection({ token, repo });
+          }
+        } else if (providerId === 'slack') {
+          const authMode = cfg.authMode === 'bot' ? 'bot' : 'webhook';
+          const sendTestMessage = Boolean((req.body as Record<string, unknown> | undefined)?.sendTestMessage);
+          result = await testSlackConnection(
+            {
+              authMode,
+              webhookUrl: credentials.webhookUrl,
+              botToken: credentials.botToken,
+              channelId: cfg.channelId,
+            },
+            { sendTestMessage }
+          );
+        } else {
+          result = { ok: false, message: 'Unsupported integration provider.' };
+        }
+
+        const enabled = existing ? Boolean(existing.enabled) : true;
+        const saved = upsertStoredIntegration({
+          ownerId,
+          orgId,
+          providerId,
+          enabled,
+          status: !enabled ? 'disabled' : result.ok ? 'connected' : 'error',
+          config: cfg,
+          credentialsEnc: existing?.credentials_enc ?? null,
+          credentialHint: existing?.credential_hint ?? null,
+          permissions: perms,
+          lastTestedAt: now,
+          lastError: result.ok ? null : result.message,
+        });
+
+        res.status(result.ok ? 200 : 400).json({
+          ok: result.ok,
+          message: result.message,
+          details: result.details,
+          integration: toPublicIntegrationState(ownerId, orgId, providerId, saved),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Integration connectivity test failed.';
+        res.status(400).json({ error: redactText(msg).slice(0, 300) });
+      }
+    }
+  );
+
+  app.delete('/api/integrations/:providerId', mutationLimiter, (req: Request, res: Response) => {
+    try {
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const providerId = String(req.params.providerId) as IntegrationProviderId;
+      disconnectIntegration(ownerId, orgId, providerId);
+      res.json({
+        ok: true,
+        integration: toPublicIntegrationState(ownerId, orgId, providerId, null),
+      });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.post('/api/integrations/github/sync', analysisLimiter, async (req: Request, res: Response) => {
+    try {
+      const ownerId = getRequestSessionId(req);
+      const orgId = getRequestOrgId(req);
+      const existing = getStoredIntegration(ownerId, orgId, 'github');
+      const cfg = existing?.config_json
+        ? (JSON.parse(existing.config_json) as Record<string, string>)
+        : {};
+      const perms = existing?.permissions_json
+        ? (JSON.parse(existing.permissions_json) as Record<string, boolean>)
+        : getDefaultPermissions(getProviderMeta('github')!);
+      const { credentials } = getEffectiveCredentials(existing, 'github');
+
+      if (existing && !existing.enabled) {
+        res.status(400).json({ error: 'GitHub integration is currently disabled.' });
+        return;
+      }
+      if (!perms.syncWorkflowLogs) {
+        res.status(403).json({
+          error: 'Permission "Sync failed workflow runs" is turned off for GitHub.',
+        });
+        return;
+      }
+      const repo = cfg.repo?.trim() || '';
+      const token = credentials.token?.trim() || '';
+      if (!repo || !token) {
+        res.status(400).json({ error: 'Configure GitHub repository and token first.' });
+        return;
+      }
+
+      const limit = Math.min(10, Math.max(1, Number((req.body as Record<string, unknown> | undefined)?.limit) || 5));
+      const runs = await fetchGithubFailedRuns({ token, repo, limit });
+      let syncedCount = 0;
+      let skippedDuplicates = 0;
+      const investigationIds: string[] = [];
+
+      for (const run of runs) {
+        const dup = findIngestedEvent(ownerId, orgId, 'github', run.contentHash);
+        if (dup) {
+          skippedDuplicates += 1;
+          continue;
+        }
+        recordIngestedEvent({
+          ownerId,
+          orgId,
+          providerId: 'github',
+          externalId: run.externalId,
+          contentHash: run.contentHash,
+          sourceName: run.sourceName,
+        });
+        const buf = Buffer.from(run.logText, 'utf8');
+        const result = await runFullAnalysisPipeline({
+          rawBuffer: buf,
+          fileName: run.sourceName,
+          fileSizeBytes: buf.byteLength,
+          ownerId,
+          orgId,
+          forceLocalMode: true,
+        });
+        updateIngestedEventInvestigation({
+          ownerId,
+          orgId,
+          providerId: 'github',
+          contentHash: run.contentHash,
+          investigationId: result.investigation.id,
+        });
+        investigationIds.push(result.investigation.id);
+        syncedCount += 1;
+      }
+
+      const now = new Date().toISOString();
+      const saved = upsertStoredIntegration({
+        ownerId,
+        orgId,
+        providerId: 'github',
+        enabled: true,
+        status: 'connected',
+        config: cfg,
+        credentialsEnc: existing?.credentials_enc ?? null,
+        credentialHint: existing?.credential_hint ?? null,
+        permissions: perms,
+        lastTestedAt: existing?.last_tested_at ?? now,
+        lastSyncAt: now,
+        lastError: null,
+      });
+
+      res.json({
+        ok: true,
+        fetchedCount: runs.length,
+        syncedCount,
+        skippedDuplicates,
+        investigationIds,
+        integration: toPublicIntegrationState(ownerId, orgId, 'github', saved),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'GitHub workflow sync failed.';
+      res.status(400).json({ error: redactText(msg).slice(0, 300) });
+    }
+  });
+
+  app.post(
+    '/api/integrations/github/issues/:id',
+    mutationLimiter,
+    async (req: Request, res: Response) => {
+      try {
+        const ownerId = getRequestSessionId(req);
+        const orgId = getRequestOrgId(req);
+        const record = getInvestigationById(String(req.params.id), ownerId, orgId);
+        if (!record) {
+          res.status(404).json({ error: 'Investigation not found.' });
+          return;
+        }
+        const existing = getStoredIntegration(ownerId, orgId, 'github');
+        if (!existing || !existing.enabled || existing.status !== 'connected') {
+          res.status(400).json({
+            error: 'GitHub is not connected. Verify your connection in Settings > Integrations.',
+          });
+          return;
+        }
+        const cfg = JSON.parse(existing.config_json) as Record<string, string>;
+        const perms = JSON.parse(existing.permissions_json) as Record<string, boolean>;
+        if (!perms.createIssues) {
+          res.status(403).json({
+            error: 'Permission "Create GitHub issues" is disabled in Settings > Integrations.',
+          });
+          return;
+        }
+        const { credentials } = getEffectiveCredentials(existing, 'github');
+        if (!credentials.token || !cfg.repo) {
+          res.status(400).json({ error: 'Missing GitHub token or repository configuration.' });
+          return;
+        }
+        const issue = await createGithubIssueFromInvestigation({
+          token: credentials.token,
+          repo: cfg.repo,
+          investigation: record,
+        });
+        res.status(201).json({ ok: true, ...issue });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to create GitHub issue.';
+        res.status(400).json({ error: redactText(msg).slice(0, 300) });
+      }
+    }
+  );
+
+  app.post(
+    '/api/integrations/slack/notify/:id',
+    mutationLimiter,
+    async (req: Request, res: Response) => {
+      try {
+        const ownerId = getRequestSessionId(req);
+        const orgId = getRequestOrgId(req);
+        const record = getInvestigationById(String(req.params.id), ownerId, orgId);
+        if (!record) {
+          res.status(404).json({ error: 'Investigation not found.' });
+          return;
+        }
+        const existing = getStoredIntegration(ownerId, orgId, 'slack');
+        if (!existing || !existing.enabled || existing.status !== 'connected') {
+          res.status(400).json({
+            error: 'Slack is not connected. Verify your connection in Settings > Integrations.',
+          });
+          return;
+        }
+        const cfg = JSON.parse(existing.config_json) as Record<string, string>;
+        const perms = JSON.parse(existing.permissions_json) as Record<string, boolean>;
+        if (!perms.sendIncidentAlerts) {
+          res.status(403).json({
+            error: 'Permission "Send incident notifications" is disabled in Settings > Integrations.',
+          });
+          return;
+        }
+        const { credentials } = getEffectiveCredentials(existing, 'slack');
+        const result = await sendSlackIncidentAlert({
+          creds: {
+            authMode: cfg.authMode === 'bot' ? 'bot' : 'webhook',
+            webhookUrl: credentials.webhookUrl,
+            botToken: credentials.botToken,
+            channelId: cfg.channelId,
+          },
+          investigation: record,
+          includeRootCauseSummary: perms.includeRootCauseSummary !== false,
+          appUrl: process.env.APP_URL?.trim() || undefined,
+        });
+        res.status(result.ok ? 200 : 400).json(result);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to send Slack notification.';
+        res.status(400).json({ error: redactText(msg).slice(0, 300) });
+      }
+    }
+  );
+
+  app.post(
+    '/api/integrations/http-ingest/keys',
+    mutationLimiter,
+    (req: Request, res: Response) => {
+      try {
+        const ownerId = getRequestSessionId(req);
+        const orgId = getRequestOrgId(req);
+        const rawName = String((req.body as Record<string, unknown> | undefined)?.name ?? '').trim();
+        if (!rawName) {
+          res.status(400).json({ error: 'Provide a descriptive name for the ingestion API key.' });
+          return;
+        }
+        const { rawKey, keyPrefix, keyHash } = generateIngestApiKey();
+        const keyMeta = createIngestApiKeyRecord({
+          id: crypto.randomUUID(),
+          ownerId,
+          orgId,
+          name: rawName,
+          keyPrefix,
+          keyHash,
+          scopes: ['logs:ingest'],
+        });
+        res.status(201).json({
+          apiKey: rawKey,
+          keyMeta,
+          notice: 'Copy this key now. For security, it is stored as a SHA-256 hash and cannot be viewed again.',
+        });
+      } catch (err) {
+        const formatted = formatApiError(err);
+        res.status(formatted.status).json({ error: formatted.message });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/integrations/http-ingest/keys/:keyId',
+    mutationLimiter,
+    (req: Request, res: Response) => {
+      try {
+        const ownerId = getRequestSessionId(req);
+        const orgId = getRequestOrgId(req);
+        const revoked = revokeIngestApiKey(String(req.params.keyId), ownerId, orgId);
+        if (!revoked) {
+          res.status(404).json({ error: 'API key not found or already revoked.' });
+          return;
+        }
+        res.json({ ok: true });
+      } catch (err) {
+        const formatted = formatApiError(err);
+        res.status(formatted.status).json({ error: formatted.message });
+      }
+    }
+  );
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const formatted = formatApiError(err);

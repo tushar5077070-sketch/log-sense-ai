@@ -19,6 +19,12 @@ import {
   type StoredMatchVerification,
 } from './incidentIntelligence.ts';
 import { redactText } from './secretRedactor.ts';
+import type {
+  IngestApiKeyPublic,
+  IntegrationProviderId,
+  IntegrationStatus,
+  StoredIntegrationRow,
+} from './integrations/types.ts';
 
 const MAX_STORED_ENTRIES = 5000;
 const RECORD_CACHE_MAX = 16;
@@ -149,7 +155,7 @@ function getDb(): DatabaseSync {
   db.exec('PRAGMA synchronous = NORMAL;');
   db.exec('PRAGMA temp_store = MEMORY;');
   db.exec('PRAGMA cache_size = -64000;');
-  db.exec('PRAGMA mmap_size = 134217728;');
+  db.exec('PRAGMA mmap_size = 0;');
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS investigations (
@@ -290,6 +296,53 @@ function getDb(): DatabaseSync {
       FOREIGN KEY (source_investigation_id) REFERENCES investigations(id) ON DELETE CASCADE,
       FOREIGN KEY (target_investigation_id) REFERENCES investigations(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS integrations (
+      owner_id TEXT NOT NULL,
+      org_id TEXT NOT NULL,
+      provider_id TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'not_configured',
+      config_json TEXT NOT NULL DEFAULT '{}',
+      credentials_enc TEXT,
+      credential_hint TEXT,
+      permissions_json TEXT NOT NULL DEFAULT '{}',
+      last_tested_at TEXT,
+      last_sync_at TEXT,
+      last_error TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (owner_id, org_id, provider_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS ingest_api_keys (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      org_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      key_prefix TEXT NOT NULL,
+      key_hash TEXT NOT NULL UNIQUE,
+      scopes_json TEXT NOT NULL DEFAULT '["logs:ingest"]',
+      last_used_at TEXT,
+      created_at TEXT NOT NULL,
+      revoked_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS ingested_events (
+      owner_id TEXT NOT NULL,
+      org_id TEXT NOT NULL,
+      provider_id TEXT NOT NULL,
+      external_id TEXT,
+      content_hash TEXT NOT NULL,
+      investigation_id TEXT,
+      source_name TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (owner_id, org_id, provider_id, content_hash)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_ingest_keys_owner
+      ON ingest_api_keys(owner_id, org_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ingested_events_owner_created
+      ON ingested_events(owner_id, org_id, created_at DESC);
 
     CREATE INDEX IF NOT EXISTS idx_investigations_owner_created
       ON investigations(owner_id, created_at DESC);
@@ -1209,3 +1262,348 @@ export function purgeExpiredInvestigations(maxAgeDays: number): number {
   if (Number(res.changes ?? 0) > 0) recordCache.clear();
   return Number(res.changes ?? 0);
 }
+
+// ---------------------------------------------------------------------------
+// Infrastructure Integrations (strictly isolated by owner_id + org_id)
+// ---------------------------------------------------------------------------
+
+export function getStoredIntegration(
+  ownerId: string,
+  orgId: string,
+  providerId: IntegrationProviderId
+): StoredIntegrationRow | null {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT owner_id, org_id, provider_id, enabled, status, config_json,
+              credentials_enc, credential_hint, permissions_json,
+              last_tested_at, last_sync_at, last_error, updated_at
+       FROM integrations
+       WHERE owner_id = ? AND org_id = ? AND provider_id = ?`
+    )
+    .get(ownerId, orgId, providerId) as StoredIntegrationRow | undefined;
+  return row ?? null;
+}
+
+export function listStoredIntegrations(
+  ownerId: string,
+  orgId: string
+): StoredIntegrationRow[] {
+  const db = getDb();
+  return db
+    .prepare(
+      `SELECT owner_id, org_id, provider_id, enabled, status, config_json,
+              credentials_enc, credential_hint, permissions_json,
+              last_tested_at, last_sync_at, last_error, updated_at
+       FROM integrations
+       WHERE owner_id = ? AND org_id = ?`
+    )
+    .all(ownerId, orgId) as unknown as StoredIntegrationRow[];
+}
+
+export function upsertStoredIntegration(params: {
+  ownerId: string;
+  orgId: string;
+  providerId: IntegrationProviderId;
+  enabled: boolean;
+  status: IntegrationStatus;
+  config: Record<string, string>;
+  credentialsEnc: string | null;
+  credentialHint: string | null;
+  permissions: Record<string, boolean>;
+  lastTestedAt?: string | null;
+  lastSyncAt?: string | null;
+  lastError?: string | null;
+}): StoredIntegrationRow {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const existing = getStoredIntegration(params.ownerId, params.orgId, params.providerId);
+  const lastTestedAt =
+    params.lastTestedAt !== undefined ? params.lastTestedAt : existing?.last_tested_at ?? null;
+  const lastSyncAt =
+    params.lastSyncAt !== undefined ? params.lastSyncAt : existing?.last_sync_at ?? null;
+  const lastError =
+    params.lastError !== undefined ? params.lastError : existing?.last_error ?? null;
+
+  db.prepare(
+    `INSERT INTO integrations (
+       owner_id, org_id, provider_id, enabled, status, config_json,
+       credentials_enc, credential_hint, permissions_json,
+       last_tested_at, last_sync_at, last_error, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(owner_id, org_id, provider_id) DO UPDATE SET
+       enabled = excluded.enabled,
+       status = excluded.status,
+       config_json = excluded.config_json,
+       credentials_enc = excluded.credentials_enc,
+       credential_hint = excluded.credential_hint,
+       permissions_json = excluded.permissions_json,
+       last_tested_at = excluded.last_tested_at,
+       last_sync_at = excluded.last_sync_at,
+       last_error = excluded.last_error,
+       updated_at = excluded.updated_at`
+  ).run(
+    params.ownerId,
+    params.orgId,
+    params.providerId,
+    params.enabled ? 1 : 0,
+    params.status,
+    JSON.stringify(params.config),
+    params.credentialsEnc,
+    params.credentialHint,
+    JSON.stringify(params.permissions),
+    lastTestedAt,
+    lastSyncAt,
+    lastError ? redactText(lastError).slice(0, 400) : null,
+    now
+  );
+
+  return getStoredIntegration(params.ownerId, params.orgId, params.providerId)!;
+}
+
+export function deleteStoredIntegration(
+  ownerId: string,
+  orgId: string,
+  providerId: IntegrationProviderId
+): boolean {
+  const db = getDb();
+  const res = db
+    .prepare(
+      `DELETE FROM integrations WHERE owner_id = ? AND org_id = ? AND provider_id = ?`
+    )
+    .run(ownerId, orgId, providerId);
+  return Number(res.changes ?? 0) > 0;
+}
+
+export function listGithubWebhookIntegrations(): StoredIntegrationRow[] {
+  const db = getDb();
+  return db
+    .prepare(
+      `SELECT owner_id, org_id, provider_id, enabled, status, config_json,
+              credentials_enc, credential_hint, permissions_json,
+              last_tested_at, last_sync_at, last_error, updated_at
+       FROM integrations
+       WHERE provider_id = 'github' AND enabled = 1`
+    )
+    .all() as unknown as StoredIntegrationRow[];
+}
+
+export function createIngestApiKeyRecord(params: {
+  id: string;
+  ownerId: string;
+  orgId: string;
+  name: string;
+  keyPrefix: string;
+  keyHash: string;
+  scopes: string[];
+}): IngestApiKeyPublic {
+  const db = getDb();
+  const createdAt = new Date().toISOString();
+  const safeName = redactText(params.name).trim().slice(0, 80) || 'Ingestion key';
+  db.prepare(
+    `INSERT INTO ingest_api_keys (
+       id, owner_id, org_id, name, key_prefix, key_hash, scopes_json, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    params.id,
+    params.ownerId,
+    params.orgId,
+    safeName,
+    params.keyPrefix,
+    params.keyHash,
+    JSON.stringify(params.scopes),
+    createdAt
+  );
+  return {
+    id: params.id,
+    name: safeName,
+    keyPrefix: params.keyPrefix,
+    scopes: params.scopes,
+    lastUsedAt: null,
+    createdAt,
+    revokedAt: null,
+  };
+}
+
+export function listIngestApiKeys(ownerId: string, orgId: string): IngestApiKeyPublic[] {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT id, name, key_prefix, scopes_json, last_used_at, created_at, revoked_at
+       FROM ingest_api_keys
+       WHERE owner_id = ? AND org_id = ?
+       ORDER BY created_at DESC`
+    )
+    .all(ownerId, orgId) as Array<{
+    id: string;
+    name: string;
+    key_prefix: string;
+    scopes_json: string;
+    last_used_at: string | null;
+    created_at: string;
+    revoked_at: string | null;
+  }>;
+  return rows.map((r) => {
+    let scopes: string[] = ['logs:ingest'];
+    try {
+      const parsed = JSON.parse(r.scopes_json) as unknown;
+      if (Array.isArray(parsed)) scopes = parsed.map(String);
+    } catch {
+      // keep default
+    }
+    return {
+      id: r.id,
+      name: r.name,
+      keyPrefix: r.key_prefix,
+      scopes,
+      lastUsedAt: r.last_used_at,
+      createdAt: r.created_at,
+      revokedAt: r.revoked_at,
+    };
+  });
+}
+
+export function revokeIngestApiKey(
+  id: string,
+  ownerId: string,
+  orgId: string
+): boolean {
+  const db = getDb();
+  const res = db
+    .prepare(
+      `UPDATE ingest_api_keys
+       SET revoked_at = ?
+       WHERE id = ? AND owner_id = ? AND org_id = ? AND revoked_at IS NULL`
+    )
+    .run(new Date().toISOString(), id, ownerId, orgId);
+  return Number(res.changes ?? 0) > 0;
+}
+
+export function findActiveIngestApiKeyByHash(keyHash: string): {
+  id: string;
+  ownerId: string;
+  orgId: string;
+  scopes: string[];
+} | null {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT id, owner_id, org_id, scopes_json
+       FROM ingest_api_keys
+       WHERE key_hash = ? AND revoked_at IS NULL`
+    )
+    .get(keyHash) as
+    | { id: string; owner_id: string; org_id: string; scopes_json: string }
+    | undefined;
+  if (!row) return null;
+  db.prepare(`UPDATE ingest_api_keys SET last_used_at = ? WHERE id = ?`).run(
+    new Date().toISOString(),
+    row.id
+  );
+  let scopes: string[] = ['logs:ingest'];
+  try {
+    const parsed = JSON.parse(row.scopes_json) as unknown;
+    if (Array.isArray(parsed)) scopes = parsed.map(String);
+  } catch {
+    // keep default
+  }
+  return { id: row.id, ownerId: row.owner_id, orgId: row.org_id, scopes };
+}
+
+export function findIngestedEvent(
+  ownerId: string,
+  orgId: string,
+  providerId: IntegrationProviderId,
+  contentHash: string
+): { investigationId: string | null; sourceName: string; createdAt: string } | null {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT investigation_id, source_name, created_at
+       FROM ingested_events
+       WHERE owner_id = ? AND org_id = ? AND provider_id = ? AND content_hash = ?`
+    )
+    .get(ownerId, orgId, providerId, contentHash) as
+    | { investigation_id: string | null; source_name: string; created_at: string }
+    | undefined;
+  if (!row) return null;
+  return {
+    investigationId: row.investigation_id,
+    sourceName: row.source_name,
+    createdAt: row.created_at,
+  };
+}
+
+export function recordIngestedEvent(params: {
+  ownerId: string;
+  orgId: string;
+  providerId: IntegrationProviderId;
+  externalId?: string | null;
+  contentHash: string;
+  investigationId?: string | null;
+  sourceName: string;
+}): boolean {
+  const db = getDb();
+  const res = db
+    .prepare(
+      `INSERT OR IGNORE INTO ingested_events (
+         owner_id, org_id, provider_id, external_id, content_hash, investigation_id, source_name, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      params.ownerId,
+      params.orgId,
+      params.providerId,
+      params.externalId ?? null,
+      params.contentHash,
+      params.investigationId ?? null,
+      params.sourceName,
+      new Date().toISOString()
+    );
+  return Number(res.changes ?? 0) > 0;
+}
+
+export function updateIngestedEventInvestigation(params: {
+  ownerId: string;
+  orgId: string;
+  providerId: IntegrationProviderId;
+  contentHash: string;
+  investigationId: string;
+}): void {
+  const db = getDb();
+  db.prepare(
+    `UPDATE ingested_events
+     SET investigation_id = ?
+     WHERE owner_id = ? AND org_id = ? AND provider_id = ? AND content_hash = ?`
+  ).run(
+    params.investigationId,
+    params.ownerId,
+    params.orgId,
+    params.providerId,
+    params.contentHash
+  );
+}
+
+export function countIngestedEvents(
+  ownerId: string,
+  orgId: string,
+  providerId?: IntegrationProviderId
+): number {
+  const db = getDb();
+  if (providerId) {
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM ingested_events
+         WHERE owner_id = ? AND org_id = ? AND provider_id = ?`
+      )
+      .get(ownerId, orgId, providerId) as { c: number };
+    return Number(row?.c ?? 0);
+  }
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM ingested_events WHERE owner_id = ? AND org_id = ?`
+    )
+    .get(ownerId, orgId) as { c: number };
+  return Number(row?.c ?? 0);
+}
+

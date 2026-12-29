@@ -3,6 +3,8 @@ import {
   AlertCircle,
   ChevronDown,
   ChevronRight,
+  ExternalLink,
+  GitBranch,
   HelpCircle,
   MessageSquare,
   RefreshCw,
@@ -54,6 +56,8 @@ interface RootCauseViewProps {
   onOpenExplorerWithLevel?: (level: 'ALL' | LogLevel) => void;
   onOpenAssistantDrawer: () => void;
   onNavigateUpload: () => void;
+  slackReady?: boolean;
+  githubIssueReady?: boolean;
   onNotify?: (variant: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
@@ -124,10 +128,19 @@ export function RootCauseView({
   onOpenExplorerWithLevel,
   onOpenAssistantDrawer,
   onNavigateUpload,
+  slackReady = false,
+  githubIssueReady = false,
   onNotify,
 }: RootCauseViewProps) {
   const [questionInput, setQuestionInput] = useState('');
   const [clusterCategory, setClusterCategory] = useState<'all' | 'critical' | 'error' | 'warning'>('all');
+  const [notifyingSlack, setNotifyingSlack] = useState(false);
+  const [creatingIssue, setCreatingIssue] = useState(false);
+  const [createdIssue, setCreatedIssue] = useState<{
+    investigationId: string;
+    issueUrl: string;
+    issueNumber: number;
+  } | null>(null);
   const chatInputRef = useRef<HTMLInputElement | null>(null);
 
   const starterQuestions = useMemo(
@@ -197,6 +210,58 @@ export function RootCauseView({
     setQuestionInput('');
   };
 
+  const handleNotifySlack = async () => {
+    if (notifyingSlack) return;
+    setNotifyingSlack(true);
+    try {
+      const res = await fetch(`/api/integrations/slack/notify/${investigation.id}`, {
+        method: 'POST',
+      });
+      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.message ?? data.error ?? 'Failed to notify Slack.');
+      }
+      onNotify?.('success', 'Slack alert sent', data.message);
+    } catch (err) {
+      onNotify?.('error', 'Slack notification failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setNotifyingSlack(false);
+    }
+  };
+
+  const handleCreateGithubIssue = async () => {
+    if (creatingIssue) return;
+    setCreatingIssue(true);
+    try {
+      const res = await fetch(`/api/integrations/github/issues/${investigation.id}`, {
+        method: 'POST',
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        issueUrl?: string;
+        issueNumber?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !data.issueUrl) {
+        throw new Error(data.error ?? 'Failed to create GitHub issue.');
+      }
+      setCreatedIssue({
+        investigationId: investigation.id,
+        issueUrl: data.issueUrl,
+        issueNumber: data.issueNumber ?? 0,
+      });
+      onNotify?.(
+        'success',
+        'GitHub issue created',
+        data.issueNumber ? `Issue #${data.issueNumber} opened with redacted evidence.` : undefined
+      );
+    } catch (err) {
+      onNotify?.('error', 'GitHub issue failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setCreatingIssue(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       <PageHeader
@@ -217,6 +282,28 @@ export function RootCauseView({
               onNotify={onNotify}
               className="inline-flex items-center gap-1.5 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] px-3 py-1.5 text-xs font-medium text-neutral-800 dark:text-[#e6eaf2] transition-colors hover:border-blue-500 whitespace-nowrap shrink-0"
             />
+            {slackReady && (
+              <button
+                type="button"
+                disabled={notifyingSlack}
+                onClick={() => void handleNotifySlack()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] px-3 py-1.5 text-xs font-medium text-neutral-800 dark:text-[#e6eaf2] transition-colors hover:border-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Send className="h-3.5 w-3.5" />
+                {notifyingSlack ? 'Sending...' : 'Notify Slack'}
+              </button>
+            )}
+            {githubIssueReady && (
+              <button
+                type="button"
+                disabled={creatingIssue}
+                onClick={() => void handleCreateGithubIssue()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#cfd6e1] dark:border-[#2f3747] bg-[#f9fafb] dark:bg-[#161a23] px-3 py-1.5 text-xs font-medium text-neutral-800 dark:text-[#e6eaf2] transition-colors hover:border-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <GitBranch className="h-3.5 w-3.5" />
+                {creatingIssue ? 'Creating...' : 'Create GitHub Issue'}
+              </button>
+            )}
             {geminiConfigured && (
               <button
                 type="button"
@@ -239,6 +326,26 @@ export function RootCauseView({
           </>
         }
       />
+
+      {createdIssue && createdIssue.investigationId === investigation.id && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-800 dark:text-emerald-200"
+        >
+          <span>
+            Created GitHub issue{createdIssue.issueNumber ? ` #${createdIssue.issueNumber}` : ''} with redacted incident evidence.
+          </span>
+          <a
+            href={createdIssue.issueUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 font-medium underline underline-offset-2"
+          >
+            View on GitHub
+            <ExternalLink className="h-3 w-3" />
+          </a>
+        </div>
+      )}
 
       {rca.notice && (
         <div

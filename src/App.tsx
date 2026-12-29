@@ -25,6 +25,7 @@ import type {
   HistoricalAnalytics,
   IncidentCategory,
   IncidentComparison,
+  IntegrationsOverviewResponse,
   InvestigationListItem,
   InvestigationRecord,
   InvestigationStatus,
@@ -247,7 +248,30 @@ export default function App() {
   const [compareLoading, setCompareLoading] = useState(false);
   const [compareError, setCompareError] = useState<string | null>(null);
   const [savingVerdict, setSavingVerdict] = useState(false);
+  const [slackReady, setSlackReady] = useState(false);
+  const [githubIssueReady, setGithubIssueReady] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const applyIntegrationsOverview = useCallback((overview: IntegrationsOverviewResponse) => {
+    const slack = overview.integrations.find((i) => i.provider.id === 'slack');
+    const github = overview.integrations.find((i) => i.provider.id === 'github');
+    setSlackReady(
+      Boolean(
+        slack &&
+          slack.enabled &&
+          slack.status === 'connected' &&
+          slack.permissions.sendIncidentAlerts !== false
+      )
+    );
+    setGithubIssueReady(
+      Boolean(
+        github &&
+          github.enabled &&
+          github.status === 'connected' &&
+          github.permissions.createIssues === true
+      )
+    );
+  }, []);
 
   const pushToast = useCallback(
     (variant: ToastItem['variant'], title: string, description?: string) => {
@@ -289,14 +313,21 @@ export default function App() {
   useEffect(() => {
     async function bootstrap() {
       try {
-        const [healthRes, samplesRes, historyRes] = await Promise.all([
+        const [healthRes, samplesRes, historyRes, integrationsRes] = await Promise.all([
           fetch('/api/health'),
           fetch('/api/samples'),
           fetch('/api/investigations'),
+          fetch('/api/integrations'),
         ]);
         if (healthRes.ok) {
           const h = (await healthRes.json()) as { geminiConfigured: boolean };
           setGeminiConfigured(Boolean(h.geminiConfigured));
+        }
+        if (integrationsRes.ok) {
+          const overview = (await integrationsRes.json()) as IntegrationsOverviewResponse;
+          if (Array.isArray(overview.integrations)) {
+            applyIntegrationsOverview(overview);
+          }
         }
         if (samplesRes.ok) {
           const s = (await samplesRes.json()) as { samples: SampleLogMeta[] };
@@ -1384,6 +1415,8 @@ export default function App() {
                 onOpenExplorerWithLevel={(level) => handleOpenExplorerWithLevel(level)}
                 onOpenAssistantDrawer={() => setAssistantOpen(true)}
                 onNavigateUpload={() => setActiveNav('upload')}
+                slackReady={slackReady}
+                githubIssueReady={githubIssueReady}
                 onNotify={pushToast}
               />
             )}
@@ -1461,6 +1494,12 @@ export default function App() {
                 savedCount={history.length}
                 onUpdateSettings={updateSettings}
                 onResetSettings={resetSettings}
+                onOpenInvestigation={(id) => {
+                  void refreshHistory();
+                  void handleOpenInvestigation(id);
+                }}
+                onIntegrationsChanged={applyIntegrationsOverview}
+                onNotify={pushToast}
               />
             )}
           </div>
